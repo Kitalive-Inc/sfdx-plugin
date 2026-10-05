@@ -122,6 +122,23 @@ describe('bulkLoadStream', () => {
 });
 
 describe('bulkQueryResults', () => {
+  it('collects a large result page without exceeding the call stack', async () => {
+    const page = Array.from({ length: 150_000 }, (_, index) => ({
+      Id: String(index),
+    }));
+    const job = {
+      id: '750000000000001',
+      locator: 'null',
+      createQueryRequest: async () => page,
+    };
+
+    const records = await bulkQueryResults(job);
+
+    expect(records).to.have.lengthOf(page.length);
+    expect(records[0]).to.equal(page[0]);
+    expect(records.at(-1)).to.equal(page.at(-1));
+  });
+
   it('parses each Bulk API result page independently', async () => {
     const requests: string[] = [];
     const job = {

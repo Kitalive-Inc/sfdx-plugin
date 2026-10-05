@@ -77,7 +77,7 @@ export async function bulkQueryResults(
       path,
       headers: { Accept: 'text/csv' },
     });
-    records.push(...page);
+    for (const record of page) records.push(record);
     locator = job.locator;
   } while (locator && locator !== 'null');
 
