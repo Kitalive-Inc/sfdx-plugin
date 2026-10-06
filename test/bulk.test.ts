@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { expect } from 'chai';
+import esmock from 'esmock';
 import { Connection } from '@salesforce/core';
-import { bulkLoadStream, bulkQueryResults } from '../src/bulk.js';
+import { bulkLoadStream } from '../src/bulk.js';
 
 async function* recordStream(ids: string[]) {
   for (const Id of ids) yield { Id };
@@ -121,18 +122,46 @@ describe('bulkLoadStream', () => {
   });
 });
 
-describe('bulkQueryResults', () => {
+describe('bulk query results', () => {
+  const conn = { bulk2: { pollInterval: 1000 } } as unknown as Connection;
+  let job: {
+    id: string;
+    locator?: string;
+    open: () => Promise<void>;
+    poll: () => Promise<void>;
+    delete: () => Promise<void>;
+    createQueryRequest: (request: {
+      path: string;
+    }) => Promise<{ Id: string }[]>;
+  };
+  let bulk: typeof import('../src/bulk.js');
+
+  beforeEach(async () => {
+    job = {
+      id: '750000000000001',
+      locator: undefined,
+      open: async () => undefined,
+      poll: async () => undefined,
+      delete: async () => undefined,
+      createQueryRequest: async () => [],
+    };
+    bulk = await esmock('../src/bulk.js', {
+      '@jsforce/jsforce-node/lib/api/bulk2.js': {
+        QueryJobV2: function () {
+          return job;
+        },
+      },
+    });
+  });
+
   it('collects a large result page without exceeding the call stack', async () => {
     const page = Array.from({ length: 150_000 }, (_, index) => ({
       Id: String(index),
     }));
-    const job = {
-      id: '750000000000001',
-      locator: 'null',
-      createQueryRequest: async () => page,
-    };
+    job.locator = 'null';
+    job.createQueryRequest = async () => page;
 
-    const records = await bulkQueryResults(job);
+    const records = await bulk.bulkQuery(conn, 'SELECT Id FROM Account');
 
     expect(records).to.have.lengthOf(page.length);
     expect(records[0]).to.equal(page[0]);
@@ -141,30 +170,38 @@ describe('bulkQueryResults', () => {
 
   it('parses each Bulk API result page independently', async () => {
     const requests: string[] = [];
-    const job = {
-      id: '750000000000001',
-      locator: undefined as string | undefined,
-      createQueryRequest: ({ path }: { path: string }) => {
-        requests.push(path);
-        if (requests.length === 1) {
-          return Promise.resolve().then(() => {
-            job.locator = 'next page';
-            return [{ Id: '001' }];
-          });
-        }
-        return Promise.resolve().then(() => {
-          job.locator = 'null';
-          return [{ Id: '002' }];
-        });
-      },
+    job.createQueryRequest = async ({ path }) => {
+      requests.push(path);
+      job.locator = requests.length === 1 ? 'next page' : 'null';
+      return [{ Id: String(requests.length).padStart(3, '0') }];
     };
 
-    const records = await bulkQueryResults(job);
+    const records = await bulk.bulkQuery(conn, 'SELECT Id FROM Account');
 
     expect(records).to.eql([{ Id: '001' }, { Id: '002' }]);
     expect(requests).to.eql([
       '/750000000000001/results',
       '/750000000000001/results?locator=next%20page',
     ]);
+  });
+
+  it('fetches bounded pages only as the consumer advances', async () => {
+    const requests: string[] = [];
+    job.createQueryRequest = async ({ path }) => {
+      requests.push(path);
+      job.locator = requests.length === 1 ? 'next page' : 'null';
+      return [{ Id: String(requests.length) }];
+    };
+    const records = bulk.bulkQueryStream(conn, 'SELECT Id FROM Account');
+
+    expect(requests).to.be.empty;
+    expect((await records.next()).value).to.eql({ Id: '1' });
+    expect(requests).to.eql(['/750000000000001/results?maxRecords=2000']);
+    expect((await records.next()).value).to.eql({ Id: '2' });
+    expect(requests).to.eql([
+      '/750000000000001/results?maxRecords=2000',
+      '/750000000000001/results?locator=next%20page&maxRecords=2000',
+    ]);
+    expect((await records.next()).done).to.be.true;
   });
 });

@@ -1,3 +1,4 @@
+import { Writable } from 'node:stream';
 import { expect } from 'chai';
 import { MockTestOrgData, TestContext } from '@salesforce/core/testSetup';
 import { stubSpinner } from '@salesforce/sf-plugins-core';
@@ -14,6 +15,9 @@ describe('kit data bulk query', () => {
   const invalidQuery = 'invalid';
 
   let bulkQuery: any;
+  let bulkQueryStream: any;
+  let writeCsvStream: any;
+  let streamedCsvRows: unknown[];
   let spinner: any;
   beforeEach(async () => {
     await $$.stubAuths(testOrg);
@@ -47,16 +51,31 @@ describe('kit data bulk query', () => {
         }
       }
     );
+    bulkQueryStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'bulkQueryStream'
+    ).callsFake((conn, query) =>
+      (async function* () {
+        yield* await bulkQuery(conn, query);
+      })()
+    );
+    streamedCsvRows = [];
+    writeCsvStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'writeCsvStream'
+    ).callsFake(async (rows) => {
+      for await (const row of rows) streamedCsvRows.push(row);
+    });
   });
 
   it('success', async () => {
-    await Command.run(['-o', 'test@foo.bar', '-q', validQuery]);
-    expect(bulkQuery.args[0][1]).to.eq(validQuery);
+    const result = await Command.run(['-o', 'test@foo.bar', '-q', validQuery]);
+    expect(bulkQueryStream.args[0][1]).to.eq(validQuery);
+    expect(result).to.eql({ recordCount: 1 });
     expect(spinner.stop.args[0][0]).to.eq('1 records');
   });
 
   it('outputs object field labels', async () => {
-    const writeCsv = $$.SANDBOX.stub(Command.prototype, 'writeCsv');
     $$.SANDBOX.stub(Command.prototype, 'getFieldLabels').resolves(
       new Map([
         ['Id', 'Account ID'],
@@ -71,13 +90,12 @@ describe('kit data bulk query', () => {
       validQuery,
       '--object-field-label',
     ]);
-    expect(writeCsv.args[0][0]).to.eql([
+    expect(streamedCsvRows).to.eql([
       { 'Account ID': 'id1', 'Account Name': 'name1' },
     ]);
   });
 
   it('outputs field label mappings', async () => {
-    const writeCsv = $$.SANDBOX.stub(Command.prototype, 'writeCsv');
     $$.SANDBOX.stub(Command.prototype, 'readFieldLabelMappings').returns({
       Id: 'Record ID',
     });
@@ -90,11 +108,10 @@ describe('kit data bulk query', () => {
       '--field-label-mapping',
       'path/to/field-label-mapping.json',
     ]);
-    expect(writeCsv.args[0][0]).to.eql([{ 'Record ID': 'id1', Name: 'name1' }]);
+    expect(streamedCsvRows).to.eql([{ 'Record ID': 'id1', Name: 'name1' }]);
   });
 
   it('field label mappings override object field labels', async () => {
-    const writeCsv = $$.SANDBOX.stub(Command.prototype, 'writeCsv');
     $$.SANDBOX.stub(Command.prototype, 'getFieldLabels').resolves(
       new Map([
         ['Id', 'Account ID'],
@@ -111,7 +128,7 @@ describe('kit data bulk query', () => {
       '--field-label-mapping',
       'path/to/field-label-mapping.json',
     ]);
-    expect(writeCsv.args[0][0]).to.eql([
+    expect(streamedCsvRows).to.eql([
       { 'Account ID': 'id1', 'Custom Name': 'name1' },
     ]);
   });
@@ -174,14 +191,28 @@ describe('kit data bulk query', () => {
       'path/to/query.soql',
     ]);
     expect(getQuery.args[0]).to.eql([undefined, 'path/to/query.soql']);
-    expect(bulkQuery.args[0][1]).to.eq(validQuery);
+    expect(bulkQueryStream.args[0][1]).to.eq(validQuery);
     expect(spinner.stop.args[0][0]).to.eq('1 records');
   });
 
   it('empty', async () => {
-    await Command.run(['-o', 'test@foo.bar', '-q', emptyQuery]);
-    expect(bulkQuery.args[0][1]).to.eq(emptyQuery);
+    const result = await Command.run(['-o', 'test@foo.bar', '-q', emptyQuery]);
+    expect(bulkQueryStream.args[0][1]).to.eq(emptyQuery);
+    expect(result).to.eql({ recordCount: 0 });
+    expect(streamedCsvRows).to.be.empty;
     expect(spinner.stop.args[0][0]).to.eq('no records');
+  });
+
+  it('reports a CSV write error', async () => {
+    writeCsvStream.rejects(new Error('disk full'));
+
+    try {
+      await Command.run(['-o', 'test@foo.bar', '-q', validQuery]);
+      expect.fail('No error occurred');
+    } catch (e) {
+      expect((e as Error).message).to.contain('disk full');
+      expect(spinner.stop.args[0][0]).to.eq('error');
+    }
   });
 
   it('error', async () => {
@@ -189,7 +220,7 @@ describe('kit data bulk query', () => {
       await Command.run(['-o', 'test@foo.bar', '-q', invalidQuery]);
       expect.fail('No error occurred');
     } catch (e) {
-      expect(bulkQuery.args[0][1]).to.eq(invalidQuery);
+      expect(bulkQueryStream.args[0][1]).to.eq(invalidQuery);
       expect(spinner.stop.args[0][0]).to.eq('error');
     }
   });
@@ -204,7 +235,7 @@ describe('kit data bulk query', () => {
       '10',
       '--all',
     ]);
-    expect(bulkQuery.args[0][2]).to.eql({ all: true, wait: 10 });
+    expect(bulkQueryStream.args[0][2]).to.eql({ all: true, wait: 10 });
     expect(spinner.stop.args[0][0]).to.eq('1 records');
   });
 
@@ -292,5 +323,50 @@ describe('kit data bulk query field labels', () => {
       ['Id', 'Account ID'],
       ['Name', 'Custom Name'],
     ]);
+  });
+});
+
+describe('kit data bulk query CSV stream', () => {
+  const command = Object.create(Command.prototype) as Command;
+
+  it('writes the header and BOM once across streamed rows', async () => {
+    const chunks: Buffer[] = [];
+    const stream = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        callback();
+      },
+    });
+    async function* rows() {
+      yield { Id: '001', Name: 'First' };
+      yield { Id: '002', Name: 'Second' };
+    }
+
+    await command.writeCsvStream(rows(), stream);
+
+    expect(Buffer.concat(chunks).toString('utf8')).to.eq(
+      '\ufeffId,Name\n001,First\n002,Second'
+    );
+    expect(stream.writableFinished).to.be.true;
+  });
+
+  it('propagates a destination write error', async () => {
+    const stream = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(new Error('disk full'));
+      },
+    });
+
+    try {
+      await command.writeCsvStream(
+        (async function* () {
+          yield { Id: '001' };
+        })(),
+        stream
+      );
+      expect.fail('No error occurred');
+    } catch (e) {
+      expect((e as Error).message).to.eq('disk full');
+    }
   });
 });

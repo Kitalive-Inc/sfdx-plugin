@@ -52,6 +52,8 @@ export type QueryOptions = {
   wait?: number;
 };
 
+const BULK_QUERY_PAGE_SIZE = 2000;
+
 type BulkQueryResultJob = {
   id: string;
   locator?: string;
@@ -62,33 +64,49 @@ type BulkQueryResultJob = {
   }) => Promise<Record[]>;
 };
 
-export async function bulkQueryResults(
-  job: BulkQueryResultJob
-): Promise<Record[]> {
-  const records: Record[] = [];
+async function* bulkQueryPages(
+  job: BulkQueryResultJob,
+  maxRecords?: number
+): AsyncGenerator<Record[]> {
   let locator: string | undefined;
 
   do {
-    const path = locator
-      ? `/${job.id}/results?locator=${encodeURIComponent(locator)}`
-      : `/${job.id}/results`;
+    const params = [
+      locator ? `locator=${encodeURIComponent(locator)}` : '',
+      maxRecords ? `maxRecords=${maxRecords}` : '',
+    ]
+      .filter(Boolean)
+      .join('&');
+    const path = `/${job.id}/results${params ? `?${params}` : ''}`;
     const page = await job.createQueryRequest({
       method: 'GET',
       path,
       headers: { Accept: 'text/csv' },
     });
-    for (const record of page) records.push(record);
     locator = job.locator;
+    yield page;
   } while (locator && locator !== 'null');
+}
 
+async function* bulkQueryPageRecords(
+  job: BulkQueryResultJob,
+  maxRecords?: number
+): AsyncGenerator<Record> {
+  for await (const page of bulkQueryPages(job, maxRecords)) yield* page;
+}
+
+async function collectRecords(rows: AsyncIterable<Record>): Promise<Record[]> {
+  const records: Record[] = [];
+  for await (const record of rows) records.push(record);
   return records;
 }
 
-export async function bulkQuery(
+async function* bulkQueryRecords(
   conn: Connection,
   query: string,
-  options?: QueryOptions
-): Promise<Record[]> {
+  options?: QueryOptions,
+  maxRecords?: number
+): AsyncGenerator<Record> {
   const wait = options?.wait ?? 5;
   const job = new QueryJobV2(conn, {
     bodyParams: {
@@ -107,11 +125,30 @@ export async function bulkQuery(
       conn.bulk2.pollInterval,
       Duration.minutes(wait).milliseconds
     );
-    return bulkQueryResults(job as unknown as BulkQueryResultJob);
+    yield* bulkQueryPageRecords(
+      job as unknown as BulkQueryResultJob,
+      maxRecords
+    );
   } catch (error) {
     job.delete().catch(() => undefined);
     throw error;
   }
+}
+
+export async function* bulkQueryStream(
+  conn: Connection,
+  query: string,
+  options?: QueryOptions
+): AsyncGenerator<Record> {
+  yield* bulkQueryRecords(conn, query, options, BULK_QUERY_PAGE_SIZE);
+}
+
+export async function bulkQuery(
+  conn: Connection,
+  query: string,
+  options?: QueryOptions
+): Promise<Record[]> {
+  return collectRecords(bulkQueryRecords(conn, query, options));
 }
 
 export function bulkLoad(

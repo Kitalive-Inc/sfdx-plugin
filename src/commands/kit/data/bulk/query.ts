@@ -1,12 +1,13 @@
 import fs from 'node:fs';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { Connection, Messages, Org } from '@salesforce/core';
-import { write } from '@fast-csv/format';
+import { format } from '@fast-csv/format';
 import { Record as JsforceRecord } from '@jsforce/jsforce-node';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import { JsonMap } from '@salesforce/ts-types';
 import { getFlattenedFields, parseQuery } from '@jetstreamapp/soql-parser-js';
-import { bulkQuery, QueryOptions } from '../../../../bulk.js';
+import { bulkQuery, bulkQueryStream, QueryOptions } from '../../../../bulk.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages(
@@ -14,7 +15,9 @@ const messages = Messages.loadMessages(
   'data.bulk.query'
 );
 
-export default class QueryCommand extends SfCommand<JsonMap[]> {
+export default class QueryCommand extends SfCommand<
+  JsonMap[] | { recordCount: number }
+> {
   public static readonly summary = messages.getMessage('summary');
 
   public static readonly examples = messages.getMessages('examples');
@@ -53,7 +56,7 @@ export default class QueryCommand extends SfCommand<JsonMap[]> {
     'api-version': Flags.orgApiVersion(),
   };
 
-  public async run(): Promise<JsonMap[]> {
+  public async run(): Promise<JsonMap[] | { recordCount: number }> {
     const { flags } = await this.parse();
     const org = flags['target-org'] as Org;
     const conn = org.getConnection(flags['api-version'] as string);
@@ -79,34 +82,68 @@ export default class QueryCommand extends SfCommand<JsonMap[]> {
 
     this.spinner.start('Bulk query');
     try {
-      const rows = await this.bulkQuery(conn, query, {
+      const options = {
         all: flags.all as boolean,
         wait: flags.wait as number,
-      });
-      if (!rows.length) {
+      };
+      if (this.jsonEnabled()) {
+        const rows = await this.bulkQuery(conn, query, options);
+        if (!rows.length) {
+          this.spinner.stop('no records');
+          return rows;
+        }
+
+        this.spinner.stop(`${rows.length} records`);
+        const outputRows = this.applyFieldLabels(rows, fieldLabels);
+        if (file) {
+          await this.writeCsvStream(outputRows, fs.createWriteStream(file));
+        }
+        return outputRows;
+      }
+
+      let recordCount = 0;
+      const rows = this.applyFieldLabelsStream(
+        this.bulkQueryStream(conn, query, options),
+        fieldLabels,
+        () => recordCount++
+      );
+      const first = await rows.next();
+      if (first.done) {
         this.spinner.stop('no records');
-        return rows;
+        return { recordCount };
       }
 
-      this.spinner.stop(`${rows.length} records`);
-
-      const outputRows = this.applyFieldLabels(rows, fieldLabels);
-
-      if (file) {
-        this.writeCsv(outputRows, fs.createWriteStream(file));
-      } else if (!this.jsonEnabled()) {
-        this.writeCsv(outputRows, process.stdout);
+      async function* streamedRows(): AsyncGenerator<JsonMap> {
+        try {
+          yield first.value;
+          yield* rows;
+        } finally {
+          await rows.return(undefined);
+        }
       }
 
-      return outputRows;
+      await this.writeCsvStream(
+        streamedRows(),
+        file ? fs.createWriteStream(file) : process.stdout
+      );
+      this.spinner.stop(`${recordCount} records`);
+      return { recordCount };
     } catch (e) {
       this.spinner.stop('error');
       throw e;
     }
   }
 
-  public writeCsv(rows: JsonMap[], stream: Writable) {
-    write(rows, { headers: true, writeBOM: true }).pipe(stream);
+  public async writeCsvStream(
+    rows: Iterable<JsonMap> | AsyncIterable<JsonMap>,
+    stream: Writable
+  ) {
+    await pipeline(
+      Readable.from(rows),
+      format({ headers: true, writeBOM: true }),
+      stream,
+      { end: stream !== process.stdout }
+    );
   }
 
   public getQuery(query?: string, queryFile?: string): string {
@@ -187,14 +224,31 @@ export default class QueryCommand extends SfCommand<JsonMap[]> {
   ): JsonMap[] {
     if (!labels.size) return rows;
 
-    return rows.map((row) =>
-      Object.fromEntries(
-        Object.entries(row).map(([fieldName, value]) => [
-          labels.get(fieldName) ?? fieldName,
-          value,
-        ])
-      )
+    return rows.map((row) => this.applyFieldLabel(row, labels));
+  }
+
+  public applyFieldLabel(
+    row: JsforceRecord,
+    labels: Map<string, string>
+  ): JsonMap {
+    if (!labels.size) return row;
+    return Object.fromEntries(
+      Object.entries(row).map(([fieldName, value]) => [
+        labels.get(fieldName) ?? fieldName,
+        value,
+      ])
     );
+  }
+
+  public async *applyFieldLabelsStream(
+    rows: AsyncIterable<JsforceRecord>,
+    labels: Map<string, string>,
+    onRow: () => void
+  ): AsyncGenerator<JsonMap> {
+    for await (const row of rows) {
+      onRow();
+      yield this.applyFieldLabel(row, labels);
+    }
   }
 
   public validateFieldLabels(soql: string, labels: Map<string, string>) {
@@ -221,6 +275,14 @@ export default class QueryCommand extends SfCommand<JsonMap[]> {
 
   public bulkQuery(conn: Connection, query: string, options: QueryOptions) {
     return bulkQuery(conn, query, options);
+  }
+
+  public bulkQueryStream(
+    conn: Connection,
+    query: string,
+    options: QueryOptions
+  ) {
+    return bulkQueryStream(conn, query, options);
   }
 
   private findDuplicatedLabels(
