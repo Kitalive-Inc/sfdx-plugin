@@ -344,6 +344,71 @@ describe('source delta', () => {
     });
   }
 
+  for (const [fromType, toType] of [
+    ['Summary', 'Text'],
+    ['Text', 'Summary'],
+    ['Summary', 'Number'],
+    ['Number', 'Summary'],
+  ]) {
+    it(`recreates a field for ${fromType} to ${toType}`, async () => {
+      const fieldPath =
+        'force-app/main/default/objects/Account/fields/Value__c.field-meta.xml';
+      const fieldXml = (type: string): string => {
+        if (type === 'Text') return fieldBefore;
+        if (type === 'Number')
+          return fieldBefore.replace(
+            '<type>Text</type>\n    <length>80</length>',
+            '<type>Number</type>\n    <precision>18</precision>\n    <scale>0</scale>'
+          );
+        return fieldBefore.replace(
+          '<type>Text</type>\n    <length>80</length>',
+          '<summaryForeignKey>Contact.AccountId</summaryForeignKey>\n    <summaryOperation>count</summaryOperation>\n    <type>Summary</type>'
+        );
+      };
+      await fs.outputFile(path.join(root, fieldPath), fieldXml(fromType));
+      execFileSync('git', ['add', '.'], { cwd: root });
+      execFileSync('git', ['commit', '-qm', `change field to ${fromType}`], {
+        cwd: root,
+      });
+      await fs.outputFile(path.join(root, fieldPath), fieldXml(toType));
+      execFileSync('git', ['add', '.'], { cwd: root });
+      execFileSync('git', ['commit', '-qm', `change field to ${toType}`], {
+        cwd: root,
+      });
+
+      const result = await generateSourceDelta({
+        root,
+        packageDirectories: [{ path: 'force-app' }],
+        from: 'HEAD~1',
+        outputDirectory: path.join(root, 'output'),
+        apiVersion: '66.0',
+        connection: sourceDeltaConnection(),
+      });
+
+      expect(result.hardBlockers).to.deep.equal([]);
+      expect(result.fieldTypeChanges).to.deep.equal([
+        {
+          fullName: 'Account.Value__c',
+          fromType,
+          toType,
+          path: fieldPath,
+          warning: `Account.Value__c: deleting and recreating the field can discard stored data (${fromType} -> ${toType})`,
+        },
+      ]);
+      expect(
+        await fs.readFile(result.manifests.preDestructive!, 'utf8')
+      ).to.include('<members>Account.Value__c</members>');
+      expect(await fs.readFile(result.manifests.package, 'utf8')).to.include(
+        '<members>Account.Value__c</members>'
+      );
+      expect(
+        result.deploySteps.some((step) =>
+          step.includes('--pre-destructive-changes')
+        )
+      ).to.equal(true);
+    });
+  }
+
   it('generates only the post destructive manifest for Git deletions', async () => {
     await fs.remove(
       path.join(root, 'force-app/main/default/classes/Unrelated.cls')

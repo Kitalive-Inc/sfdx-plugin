@@ -17,6 +17,7 @@ const execFileAsync = promisify(execFile);
 const namespace = 'http://soap.sforce.com/2006/04/metadata';
 const forcedRecreateTypes = new Set([
   'Formula',
+  'Summary',
   'MasterDetail',
   'Lookup',
   'EncryptedText',
