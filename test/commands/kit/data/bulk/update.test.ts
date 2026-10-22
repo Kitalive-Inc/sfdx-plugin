@@ -13,8 +13,8 @@ describe('kit data bulk update', () => {
   ];
 
   let Command: any;
-  let bulkLoad: any;
-  let parseCsv: any;
+  let bulkLoadStream: any;
+  let parseCsvStream: any;
   beforeEach(async () => {
     await $$.stubAuths(testOrg);
     stubSfCommandUx($$.SANDBOX);
@@ -23,12 +23,22 @@ describe('kit data bulk update', () => {
     Command = await esmock(
       '../../../../../src/commands/kit/data/bulk/update.js'
     );
-    bulkLoad = $$.SANDBOX.stub(Command.prototype, 'bulkLoad').resolves({
+    bulkLoadStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'bulkLoadStream'
+    ).resolves({
       job: {},
       records: [],
     });
     $$.SANDBOX.stub(Command.prototype, 'getFieldTypes').returns({});
-    parseCsv = $$.SANDBOX.stub(Command.prototype, 'parseCsv').resolves(csvRows);
+    parseCsvStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'parseCsvStream'
+    ).callsFake(() =>
+      (async function* () {
+        yield* csvRows;
+      })()
+    );
     $$.SANDBOX.stub(Command.prototype, 'saveCsv');
   });
 
@@ -42,18 +52,21 @@ describe('kit data bulk update', () => {
   ];
   it(defaultArgs.join(' '), async () => {
     await Command.run(defaultArgs);
-    expect(parseCsv.calledWith('data/Contact.csv')).to.be.true;
+    expect(parseCsvStream.calledWith('data/Contact.csv')).to.be.true;
 
-    expect(bulkLoad.calledOnce).to.be.true;
-    expect(bulkLoad.args[0][1]).to.eq('Contact');
-    expect(bulkLoad.args[0][2]).to.eq('update');
-    expect(bulkLoad.args[0][3]).to.eql(csvRows);
-    expect(bulkLoad.args[0][4]).to.eql({
+    expect(bulkLoadStream.calledOnce).to.be.true;
+    expect(bulkLoadStream.args[0][1]).to.eq('Contact');
+    expect(bulkLoadStream.args[0][2]).to.eq('update');
+    const rows = [];
+    for await (const row of bulkLoadStream.args[0][3]) rows.push(row);
+    expect(rows).to.eql(csvRows);
+    expect(bulkLoadStream.args[0][4]).to.include({
       extIdField: undefined,
       concurrencyMode: 'Parallel',
       assignmentRuleId: undefined,
       batchSize: 10000,
       wait: undefined,
+      failureLimit: 100,
     });
   });
 });

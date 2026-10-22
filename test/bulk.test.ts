@@ -120,6 +120,68 @@ describe('bulkLoadStream', () => {
       },
     ]);
   });
+
+  it('limits retained failures and publishes batches in input order', async () => {
+    let batchNumber = 0;
+    const published: Array<{ startIndex: number; id: string }> = [];
+    const job = {
+      createBatch: () => {
+        const index = batchNumber++;
+        const batch = new EventEmitter() as EventEmitter & {
+          check: () => Promise<{ state: string; stateMessage: string }>;
+          execute: () => void;
+          poll: () => void;
+        };
+        batch.check = async () => ({ state: 'Queued', stateMessage: '' });
+        batch.execute = () => queueMicrotask(() => batch.emit('queue'));
+        batch.poll = () => {
+          setTimeout(
+            () =>
+              batch.emit('response', [
+                {
+                  id: String(index),
+                  success: false,
+                  created: false,
+                  errors: ['failed'],
+                },
+              ]),
+            index === 0 ? 20 : 0
+          );
+        };
+        return batch;
+      },
+      close: async () => ({ id: '750000000000001' }),
+    };
+    const conn = {
+      bulk: { createJob: () => job },
+    } as unknown as Connection;
+
+    const result = await bulkLoadStream(
+      conn,
+      'Account',
+      'update',
+      recordStream(['001', '002']),
+      {
+        batchSize: 1,
+        wait: 1,
+        failureLimit: 1,
+        onBatchResult: async ({ rows, results, startIndex }) => {
+          published.push({ startIndex, id: results[0].id ?? '' });
+          expect(rows).to.eql([
+            { Id: String(startIndex + 1).padStart(3, '0') },
+          ]);
+        },
+      }
+    );
+
+    expect(published).to.eql([
+      { startIndex: 0, id: '0' },
+      { startIndex: 1, id: '1' },
+    ]);
+    expect(result?.failureCount).to.eq(2);
+    expect(result?.failuresTruncated).to.be.true;
+    expect(result?.records).to.have.lengthOf(1);
+  });
 });
 
 describe('bulk query results', () => {

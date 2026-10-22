@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { pipeline } from 'node:stream';
+import { Readable, pipeline } from 'node:stream';
+import { pipeline as pipelineAsync } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SfCommand } from '@salesforce/sf-plugins-core';
 import { JsonMap } from '@salesforce/ts-types';
@@ -83,6 +84,60 @@ export function parseCsv(
       reject(e);
     }
   });
+}
+
+export async function* parseCsvStream(
+  input: Readable,
+  options?: {
+    encoding?: string;
+    delimiter?: string;
+    quote?: string;
+    skiplines?: number;
+    trim?: boolean;
+    mapping?: JsonMap;
+    convert?: (row: JsonMap) => JsonMap | null | undefined;
+  }
+): AsyncGenerator<JsonMap> {
+  const { encoding, delimiter, quote, skiplines, trim, mapping, convert } =
+    options ?? {};
+  const parser = csv.parse({
+    headers: true,
+    ignoreEmpty: true,
+    delimiter: delimiter === '\\t' ? '\t' : delimiter ?? ',',
+    quote: quote ?? '"',
+    skipLines: skiplines,
+    trim,
+  });
+  const mapper = mapping ? columnMapper(mapping) : undefined;
+  const done =
+    !encoding || encoding === 'utf8'
+      ? pipelineAsync(input, parser)
+      : pipelineAsync(input, iconv.decodeStream(encoding), parser);
+  // The parser may fail before iteration reaches the pipeline promise.
+  done.catch(() => undefined);
+  let line = 2;
+  try {
+    for await (const parsed of parser) {
+      let row = parsed as JsonMap;
+      try {
+        if (mapper) row = mapper(row);
+        const result = convert ? convert(row) : row;
+        if (result) yield result;
+        line++;
+      } catch (error) {
+        throw new Error(
+          `A error occurred in csv file at line ${line}: ${
+            (error as Error).message
+          }\ndata: ${JSON.stringify(row)}`
+        );
+      }
+    }
+    await done;
+  } finally {
+    input.destroy();
+    parser.destroy();
+    await done.catch(() => undefined);
+  }
 }
 
 export type Converter = {

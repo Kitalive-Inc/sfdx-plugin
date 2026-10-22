@@ -1,5 +1,9 @@
 /* eslint-disable */
 import path from 'path';
+import fs from 'node:fs';
+import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
+import { format } from '@fast-csv/format';
 import { Connection, Messages } from '@salesforce/core';
 import { Duration } from '@salesforce/kit';
 import { Flags } from '@salesforce/sf-plugins-core';
@@ -18,6 +22,8 @@ import {
 import CsvConvertCommand, {
   CsvCommand,
   convertCsv,
+  prepareCsvConversion,
+  CsvConvertOptions,
 } from './commands/kit/data/csv/convert.js';
 import * as utils from './utils.js';
 
@@ -30,6 +36,12 @@ export const messages = Messages.loadMessages(
 export type BulkOptions = JobOptions & {
   batchSize?: number;
   wait?: number;
+  failureLimit?: number;
+  onBatchResult?: (batch: {
+    rows: Record[];
+    results: BulkIngestBatchResult;
+    startIndex: number;
+  }) => Promise<void>;
 };
 
 export type BatchError = {
@@ -44,6 +56,8 @@ export type BulkResult =
       batches?: BatchInfo[];
       records: BulkIngestBatchResult;
       errors?: BatchError[];
+      failureCount?: number;
+      failuresTruncated?: boolean;
     }
   | undefined;
 
@@ -158,7 +172,13 @@ export function bulkLoad(
   rows: Record[],
   options?: BulkOptions
 ): Promise<BulkResult> {
-  const { batchSize = 10000, wait, ...jobOptions } = options || {};
+  const {
+    batchSize = 10000,
+    wait,
+    failureLimit,
+    onBatchResult,
+    ...jobOptions
+  } = options || {};
   const job = conn.bulk.createJob(sobject, operation, jobOptions as JobOptions);
 
   const fetchResults = async (records: BulkIngestBatchResult) => ({
@@ -221,9 +241,19 @@ export async function bulkLoadStream(
   rows: AsyncIterable<Record>,
   options?: BulkOptions
 ): Promise<BulkResult> {
-  const { batchSize = 10000, wait, ...jobOptions } = options || {};
+  const reportFailures = options?.failureLimit !== undefined;
+  const {
+    batchSize = 10000,
+    wait,
+    failureLimit = Infinity,
+    onBatchResult,
+    ...jobOptions
+  } = options || {};
   let job: ReturnType<typeof conn.bulk.createJob> | undefined;
   const failures: BulkIngestBatchResult = [];
+  let failureCount = 0;
+  let nextRowIndex = 0;
+  let previousPublished = Promise.resolve();
   const pending = new Set<Promise<void>>();
   let batchError: unknown;
   let jobClosed = false;
@@ -257,9 +287,31 @@ export async function bulkLoadStream(
       batch.execute(batchRows);
     });
 
-  const submitBatch = async (batchRows: Record[]) => {
-    const result = await executeBatch(batchRows);
-    if (wait) failures.push(...result.filter((record) => !record.success));
+  const submitBatch = async (batchRows: Record[], startIndex: number) => {
+    let release!: () => void;
+    const turn = previousPublished;
+    if (onBatchResult) {
+      previousPublished = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    try {
+      const result = await executeBatch(batchRows);
+      if (wait) {
+        for (const record of result) {
+          if (!record.success) {
+            failureCount++;
+            if (failures.length < failureLimit) failures.push(record);
+          }
+        }
+      }
+      if (onBatchResult) {
+        await turn;
+        await onBatchResult({ rows: batchRows, results: result, startIndex });
+      }
+    } finally {
+      if (onBatchResult) release();
+    }
   };
 
   const enqueueBatch = async (batchRows: Record[]) => {
@@ -267,12 +319,14 @@ export async function bulkLoadStream(
       job = conn.bulk.createJob(sobject, operation, jobOptions as JobOptions);
     }
 
+    const startIndex = nextRowIndex;
+    nextRowIndex += batchRows.length;
     if (!wait) {
-      await submitBatch(batchRows);
+      await submitBatch(batchRows, startIndex);
       return;
     }
 
-    const pendingBatch = submitBatch(batchRows);
+    const pendingBatch = submitBatch(batchRows, startIndex);
     pending.add(pendingBatch);
     pendingBatch.then(
       () => pending.delete(pendingBatch),
@@ -306,6 +360,12 @@ export async function bulkLoadStream(
     return {
       job: await closeJob(),
       records: failures,
+      ...(reportFailures
+        ? {
+            failureCount,
+            failuresTruncated: failureCount > failures.length,
+          }
+        : {}),
     };
   } catch (error) {
     await Promise.allSettled(pending);
@@ -316,6 +376,41 @@ export async function bulkLoadStream(
 }
 
 const csvFlags = CsvConvertCommand.flags;
+
+function createCsvWriter(file: string) {
+  const formatter = format({ headers: true, writeBOM: true });
+  const done = pipeline(formatter, fs.createWriteStream(file));
+  let writeError: Error | undefined;
+  done.catch((error: Error) => {
+    writeError = error;
+  });
+  return {
+    async write(row: JsonMap) {
+      if (writeError) throw writeError;
+      if (!formatter.write(row)) await once(formatter, 'drain');
+      if (writeError) throw writeError;
+    },
+    async close() {
+      formatter.end();
+      await done;
+    },
+    async abort() {
+      formatter.destroy();
+      await done.catch(() => undefined);
+    },
+  };
+}
+
+async function saveCsvStream(file: string, rows: AsyncIterable<Record>) {
+  const writer = createCsvWriter(file);
+  try {
+    for await (const row of rows) await writer.write(row);
+    await writer.close();
+  } catch (error) {
+    await writer.abort();
+    throw error;
+  }
+}
 
 export function commonFlags(operation: IngestOperation) {
   return {
@@ -402,85 +497,195 @@ export abstract class BulkCommand extends CsvCommand<BulkResult> {
 
     const fieldTypes = await this.getFieldTypes(conn, sobject);
 
+    const conversionOptions: CsvConvertOptions = {
+      input: csvfile,
+      encoding: flags.encoding,
+      delimiter: flags.delimiter,
+      quote: flags.quote,
+      skiplines: flags['skip-lines'],
+      trim: flags.trim,
+      setnull: flags['set-null'],
+      mapping: flags.mapping,
+      converter: flags.converter,
+      fieldTypes,
+    };
+
     this.spinner.start('Processing csv');
     try {
-      let rows = await convertCsv(this, {
-        input: csvfile,
-        encoding: flags.encoding,
-        delimiter: flags.delimiter,
-        quote: flags.quote,
-        skiplines: flags['skip-lines'],
-        trim: flags.trim,
-        setnull: flags['set-null'],
-        mapping: flags.mapping,
-        converter: flags.converter,
-        fieldTypes,
-      });
+      const prepared = await prepareCsvConversion(this, conversionOptions);
+      if (prepared.script.finish) {
+        return await this.runBuffered(
+          conn,
+          sobject,
+          csvfile,
+          flags,
+          conversionOptions,
+          prepared
+        );
+      }
 
-      this.spinner.stop();
-
+      const rows = this.parseCsvStream(csvfile, prepared.parseOptions);
       if (flags['convert-only']) {
         const base = path.basename(csvfile, path.extname(csvfile));
-        await this.saveCsv(
+        await saveCsvStream(
           path.join(path.dirname(csvfile), base + '.converted.csv'),
           rows
         );
-        return;
-      }
-
-      this.spinner.start(`Bulk ${this.operation}`);
-      const result = await this.bulkLoad(conn, sobject, this.operation, rows, {
-        extIdField: flags['external-id'],
-        concurrencyMode: flags['concurrency-mode'],
-        assignmentRuleId: flags['assignment-rule-id'],
-        batchSize: flags['batch-size'],
-        wait: flags.wait,
-      });
-      if (!result) return;
-
-      const batchErrors: BatchError[] = [];
-      if (flags.wait) {
-        const { numberRecordsProcessed, numberRecordsFailed } =
-          result.job as unknown as JsonMap;
-        this.spinner.stop(
-          `${numberRecordsProcessed} processed, ${numberRecordsFailed} failed.`
-        );
-
-        rows = rows.map((data, i) => {
-          const { id, errors } = result.records[i] || {};
-          const message = errors?.join(', ');
-          if (message) {
-            batchErrors.push({ line: i + 2, message, data });
-          }
-          return { ...data, Id: id, Errors: message };
-        });
-
-        if (batchErrors.length) {
-          result.errors = batchErrors;
-          this.styledHeader('Error details');
-          this.table({
-            data: batchErrors,
-            columns: ['line', 'message'],
-          });
-        }
-      } else {
         this.spinner.stop();
-        this.log(
-          messages.getMessage('asyncJob', [
-            this.config.bin,
-            conn.getUsername(),
-            result.job?.id,
-          ])
-        );
+        return undefined;
       }
 
-      if (flags['result-file']) await this.saveCsv(flags['result-file'], rows);
-
-      return result;
+      this.spinner.stop();
+      this.spinner.start(`Bulk ${this.operation}`);
+      const writer = flags['result-file']
+        ? createCsvWriter(flags['result-file'])
+        : undefined;
+      const batchErrors: BatchError[] = [];
+      try {
+        const result = await this.bulkLoadStream(
+          conn,
+          sobject,
+          this.operation,
+          rows,
+          {
+            extIdField: flags['external-id'],
+            concurrencyMode: flags['concurrency-mode'],
+            assignmentRuleId: flags['assignment-rule-id'],
+            batchSize: flags['batch-size'],
+            wait: flags.wait,
+            failureLimit: 100,
+            onBatchResult: async ({ rows: batchRows, results, startIndex }) => {
+              for (const [index, data] of batchRows.entries()) {
+                const { id, errors } = results[index] ?? {};
+                const message = errors?.join(', ');
+                if (message && batchErrors.length < 100) {
+                  batchErrors.push({
+                    line: startIndex + index + 2,
+                    message,
+                    data,
+                  });
+                }
+                if (writer) {
+                  await writer.write(
+                    flags.wait
+                      ? { ...data, Id: id ?? undefined, Errors: message }
+                      : data
+                  );
+                }
+              }
+            },
+          }
+        );
+        await writer?.close();
+        if (!result) {
+          this.spinner.stop('no records');
+          return undefined;
+        }
+        if (flags.wait) {
+          this.spinner.stop(
+            `${result.job?.numberRecordsProcessed} processed, ${result.failureCount} failed.`
+          );
+          if (batchErrors.length) {
+            result.errors = batchErrors;
+            this.styledHeader('Error details');
+            this.table({ data: batchErrors, columns: ['line', 'message'] });
+            if (result.failuresTruncated) {
+              this.logToStderr(
+                `Showing first 100 of ${result.failureCount} failures.`
+              );
+            }
+          }
+        } else {
+          this.spinner.stop();
+          this.log(
+            messages.getMessage('asyncJob', [
+              this.config.bin,
+              conn.getUsername(),
+              result.job?.id,
+            ])
+          );
+        }
+        return result;
+      } catch (error) {
+        await writer?.abort();
+        throw error;
+      }
     } catch (e) {
       this.spinner.stop('error');
       throw e;
     }
+  }
+
+  private async runBuffered(
+    conn: Connection,
+    sobject: string,
+    csvfile: string,
+    flags: any,
+    conversionOptions: CsvConvertOptions,
+    prepared: Awaited<ReturnType<typeof prepareCsvConversion>>
+  ): Promise<BulkResult> {
+    let rows = await convertCsv(this, conversionOptions, prepared);
+
+    this.spinner.stop();
+
+    if (flags['convert-only']) {
+      const base = path.basename(csvfile, path.extname(csvfile));
+      await this.saveCsv(
+        path.join(path.dirname(csvfile), base + '.converted.csv'),
+        rows
+      );
+      return;
+    }
+
+    this.spinner.start(`Bulk ${this.operation}`);
+    const result = await this.bulkLoad(conn, sobject, this.operation, rows, {
+      extIdField: flags['external-id'],
+      concurrencyMode: flags['concurrency-mode'],
+      assignmentRuleId: flags['assignment-rule-id'],
+      batchSize: flags['batch-size'],
+      wait: flags.wait,
+    });
+    if (!result) return;
+
+    const batchErrors: BatchError[] = [];
+    if (flags.wait) {
+      const { numberRecordsProcessed, numberRecordsFailed } =
+        result.job as unknown as JsonMap;
+      this.spinner.stop(
+        `${numberRecordsProcessed} processed, ${numberRecordsFailed} failed.`
+      );
+
+      rows = rows.map((data, i) => {
+        const { id, errors } = result.records[i] || {};
+        const message = errors?.join(', ');
+        if (message) {
+          batchErrors.push({ line: i + 2, message, data });
+        }
+        return { ...data, Id: id, Errors: message };
+      });
+
+      if (batchErrors.length) {
+        result.errors = batchErrors;
+        this.styledHeader('Error details');
+        this.table({
+          data: batchErrors,
+          columns: ['line', 'message'],
+        });
+      }
+    } else {
+      this.spinner.stop();
+      this.log(
+        messages.getMessage('asyncJob', [
+          this.config.bin,
+          conn.getUsername(),
+          result.job?.id,
+        ])
+      );
+    }
+
+    if (flags['result-file']) await this.saveCsv(flags['result-file'], rows);
+
+    return result;
   }
 
   protected bulkLoad(
@@ -491,6 +696,16 @@ export abstract class BulkCommand extends CsvCommand<BulkResult> {
     options?: BulkOptions
   ) {
     return bulkLoad(conn, sobject, op, rows, options);
+  }
+
+  protected bulkLoadStream(
+    conn: Connection,
+    sobject: string,
+    op: IngestOperation,
+    rows: AsyncIterable<Record>,
+    options?: BulkOptions
+  ) {
+    return bulkLoadStream(conn, sobject, op, rows, options);
   }
 
   protected async getFieldTypes(conn: Connection, sobject: string) {

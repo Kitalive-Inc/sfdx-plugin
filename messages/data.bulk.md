@@ -12,6 +12,8 @@
 
 For information about CSV file formats, see [Prepare CSV Files](https://developer.salesforce.com/docs/atlas.en-us.api_asynch.meta/api_asynch/datafiles_csv_preparing.htm) in the Bulk API Developer Guide.
 
+When waiting for results, command output and JSON include the first 100 failed records. Use --result-file to save every result row. A converter finish hook processes all input rows in memory.
+
 # flags.sobject.summary
 
 The SObject name to %s

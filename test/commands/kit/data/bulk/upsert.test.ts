@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect } from 'chai';
 import esmock from 'esmock';
 import { MockTestOrgData, TestContext } from '@salesforce/core/testSetup';
@@ -146,8 +149,10 @@ describe('kit data bulk upsert', () => {
   const mapping = {};
   let Command: any;
   let bulkLoad: any;
+  let bulkLoadStream: any;
   let readJson: any;
   let parseCsv: any;
+  let parseCsvStream: any;
   let saveCsv: any;
   let loadScript: any;
   let convert: any;
@@ -162,7 +167,7 @@ describe('kit data bulk upsert', () => {
     convert = $$.SANDBOX.fake();
     start = $$.SANDBOX.fake();
     finish = $$.SANDBOX.fake();
-    loadScript = $$.SANDBOX.fake.returns({ convert, start, finish });
+    loadScript = $$.SANDBOX.stub().returns({ convert, start, finish });
     Command = await esmock(
       '../../../../../src/commands/kit/data/bulk/upsert.js',
       {},
@@ -177,8 +182,20 @@ describe('kit data bulk upsert', () => {
       job: {},
       records: [],
     });
+    bulkLoadStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'bulkLoadStream'
+    ).resolves({ job: {}, records: [], failureCount: 0 });
     $$.SANDBOX.stub(Command.prototype, 'getFieldTypes').returns(fieldTypes);
     parseCsv = $$.SANDBOX.stub(Command.prototype, 'parseCsv').resolves(csvRows);
+    parseCsvStream = $$.SANDBOX.stub(
+      Command.prototype,
+      'parseCsvStream'
+    ).callsFake(() =>
+      (async function* () {
+        yield* csvRows;
+      })()
+    );
     saveCsv = $$.SANDBOX.stub(Command.prototype, 'saveCsv');
   });
 
@@ -193,24 +210,27 @@ describe('kit data bulk upsert', () => {
   it(defaultArgs.join(' '), async () => {
     await Command.run(defaultArgs);
 
-    expect(parseCsv.calledOnce).to.be.true;
-    expect(parseCsv.args[0][1]).to.contain({
+    expect(parseCsvStream.calledOnce).to.be.true;
+    expect(parseCsvStream.args[0][1]).to.contain({
       encoding: 'utf8',
       delimiter: ',',
     });
 
     expect(saveCsv.called).to.be.false;
 
-    expect(bulkLoad.calledOnce).to.be.true;
-    expect(bulkLoad.args[0][1]).to.eq('Contact');
-    expect(bulkLoad.args[0][2]).to.eq('upsert');
-    expect(bulkLoad.args[0][3]).to.eql(csvRows);
-    expect(bulkLoad.args[0][4]).to.eql({
+    expect(bulkLoadStream.calledOnce).to.be.true;
+    expect(bulkLoadStream.args[0][1]).to.eq('Contact');
+    expect(bulkLoadStream.args[0][2]).to.eq('upsert');
+    const rows = [];
+    for await (const row of bulkLoadStream.args[0][3]) rows.push(row);
+    expect(rows).to.eql(csvRows);
+    expect(bulkLoadStream.args[0][4]).to.include({
       extIdField: 'Id',
       concurrencyMode: 'Parallel',
       assignmentRuleId: undefined,
       batchSize: 10000,
       wait: undefined,
+      failureLimit: 100,
     });
   });
 
@@ -276,5 +296,98 @@ describe('kit data bulk upsert', () => {
 
     expect(start.calledOnce).to.be.true;
     expect(finish.calledOnce).to.be.true;
+  });
+
+  it('streams row converters without a finish hook', async () => {
+    loadScript.returns({ convert, start });
+
+    await Command.run(defaultArgs.concat('-c', 'data/converter.js'));
+
+    expect(start.calledOnce).to.be.true;
+    expect(finish.called).to.be.false;
+    expect(parseCsvStream.calledOnce).to.be.true;
+    expect(bulkLoadStream.calledOnce).to.be.true;
+    expect(bulkLoad.called).to.be.false;
+  });
+
+  it('writes every result row to a streamed result file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bulk-results-'));
+    const resultFile = join(dir, 'results.csv');
+    try {
+      bulkLoadStream.callsFake(
+        async (
+          _conn: any,
+          _sobject: any,
+          _operation: any,
+          rows: AsyncIterable<any>,
+          options: any
+        ) => {
+          const batchRows = [];
+          for await (const row of rows) batchRows.push(row);
+          await options.onBatchResult({
+            rows: batchRows,
+            startIndex: 0,
+            results: [
+              { id: '001', success: true, errors: [] },
+              { id: '002', success: false, errors: ['bad row'] },
+              { id: '003', success: true, errors: [] },
+            ],
+          });
+          return {
+            job: { numberRecordsProcessed: 3 },
+            records: [{ id: '002', success: false, errors: ['bad row'] }],
+            failureCount: 1,
+            failuresTruncated: false,
+          };
+        }
+      );
+
+      const result = await Command.run(
+        defaultArgs.concat('-w', '1', '-r', resultFile)
+      );
+      const csv = await readFile(resultFile, 'utf8');
+
+      expect(csv).to.include('LastName,Email,Id,Errors');
+      expect(csv).to.include('contact1,contact1@example.com,001,');
+      expect(csv).to.include('contact2,contact2@example.com,002,bad row');
+      expect(csv).to.include('contact3,contact3@example.com,003,');
+      expect(result.errors).to.have.lengthOf(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes converted rows without result columns when not waiting', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bulk-results-'));
+    const resultFile = join(dir, 'results.csv');
+    try {
+      bulkLoadStream.callsFake(
+        async (
+          _conn: any,
+          _sobject: any,
+          _operation: any,
+          rows: AsyncIterable<any>,
+          options: any
+        ) => {
+          const batchRows = [];
+          for await (const row of rows) batchRows.push(row);
+          await options.onBatchResult({
+            rows: batchRows,
+            startIndex: 0,
+            results: [],
+          });
+          return { job: {}, records: [], failureCount: 0 };
+        }
+      );
+
+      await Command.run(defaultArgs.concat('-r', resultFile));
+      const csv = await readFile(resultFile, 'utf8');
+
+      expect(csv).to.include('LastName,Email');
+      expect(csv).to.include('contact1,contact1@example.com');
+      expect(csv).not.to.include(',Id,Errors');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

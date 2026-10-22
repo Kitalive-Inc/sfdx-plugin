@@ -128,3 +128,22 @@ describe('parseCsv', () => {
     expect(rows).to.eql([{ col1: '値1', col2: '値2' }]);
   });
 });
+
+describe('parseCsvStream', () => {
+  it('decodes, maps, and filters rows while iterating', async () => {
+    const input = Readable.from([
+      iconv.encode('名前,値\n一,1\n二,2\n', 'cp932'),
+    ]);
+    const rows = [];
+
+    for await (const row of utils.parseCsvStream(input, {
+      encoding: 'cp932',
+      mapping: { Name: '名前', Value: '値' },
+      convert: (row) => (row.Value === '2' ? null : row),
+    })) {
+      rows.push(row);
+    }
+
+    expect(rows).to.eql([{ Name: '一', Value: '1' }]);
+  });
+});

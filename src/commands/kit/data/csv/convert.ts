@@ -31,6 +31,11 @@ export type CsvConvertOptions = {
   fieldTypes?: { [field: string]: string };
 };
 
+export type PreparedCsvConversion = {
+  parseOptions: CsvParseOptions;
+  script: utils.Converter;
+};
+
 export function normalizeDateString(str: string, format?: string) {
   if (!str) return str;
   const d = dayjs(str);
@@ -42,6 +47,27 @@ const converters = new Map([
   ['datetime', normalizeDateString],
 ]);
 
+function transformCsvRow(
+  row: JsonMap,
+  options?: CsvParseOptions
+): JsonMap | null | undefined {
+  const result = options?.convert ? options.convert(row) : row;
+  if (!result) return result;
+  if (options?.fieldTypes) {
+    for (const key of Object.keys(result)) {
+      const converter = converters.get(options.fieldTypes[key]);
+      if (converter) result[key] = converter(result[key] as string);
+    }
+  }
+  if (options?.setnull) {
+    for (const key of Object.keys(result)) {
+      if (key.includes('.')) continue;
+      if (result[key] == null || result[key] === '') result[key] = '#N/A';
+    }
+  }
+  return result;
+}
+
 export interface CsvConvertContext extends SfCommand<unknown> {
   org?: Org;
   conn?: Connection;
@@ -52,6 +78,11 @@ export interface CsvConvertContext extends SfCommand<unknown> {
     options?: CsvParseOptions
   ): Promise<JsonMap[]>;
 
+  parseCsvStream(
+    input: string,
+    options?: CsvParseOptions
+  ): AsyncIterable<JsonMap>;
+
   saveCsv(file: string, rows: JsonMap[]): Promise<void>;
 
   writeCsv(
@@ -61,29 +92,42 @@ export interface CsvConvertContext extends SfCommand<unknown> {
   ): Promise<void>;
 }
 
-export async function convertCsv(
+export async function prepareCsvConversion(
   cmd: CsvConvertContext,
   options: CsvConvertOptions
-): Promise<JsonMap[]> {
-  try {
-    const { input, mapping, converter, ...csvOptions } = options;
-    const mappingJson = mapping
-      ? ((await fs.readJson(mapping)) as JsonMap)
-      : undefined;
-    const script = converter
-      ? await utils.loadScript(converter)
-      : ({} as utils.Converter);
-
-    if (script.start) await script.start(cmd);
-
-    let rows = await cmd.parseCsv(input ?? process.stdin, {
+): Promise<PreparedCsvConversion> {
+  const { mapping, converter, ...csvOptions } = options;
+  const mappingJson = mapping
+    ? ((await fs.readJson(mapping)) as JsonMap)
+    : undefined;
+  const script = converter
+    ? await utils.loadScript(converter)
+    : ({} as utils.Converter);
+  if (script.start) await script.start(cmd);
+  return {
+    parseOptions: {
       ...csvOptions,
       mapping: mappingJson,
       convert: script.convert,
-    });
+    },
+    script,
+  };
+}
 
-    if (script.finish) {
-      const result = await script.finish(rows, cmd);
+export async function convertCsv(
+  cmd: CsvConvertContext,
+  options: CsvConvertOptions,
+  prepared?: PreparedCsvConversion
+): Promise<JsonMap[]> {
+  try {
+    const conversion = prepared ?? (await prepareCsvConversion(cmd, options));
+    let rows = await cmd.parseCsv(
+      options.input ?? process.stdin,
+      conversion.parseOptions
+    );
+
+    if (conversion.script.finish) {
+      const result = await conversion.script.finish(rows, cmd);
       if (result) rows = result;
     }
 
@@ -107,31 +151,23 @@ export abstract class CsvCommand<T>
     input: string | NodeJS.ReadableStream,
     options?: CsvParseOptions
   ): Promise<JsonMap[]> {
-    const convert = options?.convert;
     return utils.parseCsv(
       typeof input === 'string' ? fs.createReadStream(input) : input,
       {
         ...options,
-        convert: (row) => {
-          const result = convert ? convert(row) : row;
-          if (!result) return;
-          if (options?.fieldTypes) {
-            for (const key of Object.keys(result)) {
-              const converter = converters.get(options.fieldTypes[key]);
-              if (converter) result[key] = converter(result[key] as string);
-            }
-          }
-          if (options?.setnull) {
-            for (const key of Object.keys(result)) {
-              if (key.includes('.')) continue; // skip reference
-              if (result[key] == null || result[key] === '')
-                result[key] = '#N/A';
-            }
-          }
-          return result;
-        },
+        convert: (row) => transformCsvRow(row, options),
       }
     );
+  }
+
+  public parseCsvStream(
+    input: string,
+    options?: CsvParseOptions
+  ): AsyncIterable<JsonMap> {
+    return utils.parseCsvStream(fs.createReadStream(input), {
+      ...options,
+      convert: (row) => transformCsvRow(row, options),
+    });
   }
 
   public async saveCsv(file: string, rows: JsonMap[]): Promise<void> {
