@@ -37,6 +37,7 @@ export type FieldTypeChange = {
   toType: string;
   path: string;
   warning: string;
+  requiresRecreation: boolean;
 };
 
 export type ManualReview = {
@@ -50,6 +51,8 @@ export type SourceDeltaResult = {
   deploymentInstructions: string;
   diagnostics: string[];
   fieldTypeChanges: FieldTypeChange[];
+  fieldDependencies: FieldDependency[];
+  optionalReferenceEditSteps: string[];
   flows: string[];
   manualReview: ManualReview[];
   warnings: string[];
@@ -88,6 +91,17 @@ type Dependency = {
   fieldNames: string[];
   restore?: boolean;
 };
+
+type FieldDependency = Pick<
+  Dependency,
+  'type' | 'fullName' | 'managed' | 'fieldNames'
+> & {
+  path?: string;
+};
+
+type ResolvedMetadata = { id: string; fullName: string; managed: boolean };
+
+type DependencyIssue = { fieldName: string; message: string };
 
 type DependencyRow = {
   MetadataComponentId: string;
@@ -197,16 +211,20 @@ function array<T>(value: T | T[] | undefined): T[] {
   return Array.isArray(value) ? value : [value];
 }
 
-function effectiveFieldType(xml: string): string {
-  if (/<formula(?:\s[^>]*)?>[\s\S]*?<\/formula>/.test(xml)) return 'Formula';
-  const match = xml.match(/<type>([^<]+)<\/type>/);
-  return match?.[1]?.trim() ?? 'Unknown';
+function fieldType(
+  xml: string
+): { type: string; formula: boolean } | undefined {
+  const { CustomField: field } = parser.parse(xml) as {
+    CustomField?: { type?: string; formula?: unknown };
+  };
+  const type = typeof field?.type === 'string' ? field.type.trim() : '';
+  return type ? { type, formula: field?.formula !== undefined } : undefined;
 }
 
 function fieldFullName(filepath: string): string | undefined {
   const normalized = filepath.replaceAll('\\', '/');
   const match = normalized.match(
-    /\/objects\/([^/]+)\/fields\/([^/]+)\.field-meta\.xml$/
+    /(?:^|\/)objects\/([^/]+)\/fields\/([^/]+)\.field-meta\.xml$/
   );
   return match ? `${match[1]}.${match[2]}` : undefined;
 }
@@ -215,41 +233,78 @@ async function detectFieldTypeChanges(
   options: GenerateSourceDeltaOptions,
   forceIgnore: ForceIgnore
 ): Promise<FieldTypeChange[]> {
-  const sourcePaths = options.packageDirectories.map((item) => item.path);
   const changed = await git(options.root, [
     'diff',
     '--name-only',
+    '--no-renames',
+    '-z',
     options.from,
     'HEAD',
     '--',
-    ...sourcePaths,
+    ...options.packageDirectories.map((item) => item.path),
   ]);
+  const removed = new Map<string, string[]>();
+  const added = new Map<string, Array<{ filepath: string; xml: string }>>();
   const results: FieldTypeChange[] = [];
-  for (const filepath of changed.split('\n').filter(Boolean)) {
-    if (!filepath.endsWith('.field-meta.xml')) continue;
-    if (forceIgnore.denies(path.join(options.root, filepath))) continue;
-    const fullName = fieldFullName(filepath);
-    if (!fullName) continue;
-    // eslint-disable-next-line no-await-in-loop
-    const [fromXml, toXml] = await Promise.all([
-      gitFile(options.root, options.from, filepath),
-      gitFile(options.root, 'HEAD', filepath),
-    ]);
-    if (!fromXml || !toXml) continue;
-    const fromType = effectiveFieldType(fromXml);
-    const toType = effectiveFieldType(toXml);
-    if (fromType === toType) continue;
-    if (relationshipTypes.has(fromType) && relationshipTypes.has(toType))
-      continue;
-    if (!forcedRecreateTypes.has(fromType) && !forcedRecreateTypes.has(toType))
-      continue;
+  const compare = (
+    fullName: string,
+    filepath: string,
+    fromXml: string,
+    toXml: string
+  ): void => {
+    const from = fieldType(fromXml);
+    const to = fieldType(toXml);
+    if (!from || !to || (from.type === to.type && from.formula === to.formula))
+      return;
+    const formulaReturnChange = from.formula && to.formula;
+    const fromType = from.formula
+      ? formulaReturnChange
+        ? `Formula (${from.type})`
+        : 'Formula'
+      : from.type;
+    const toType = to.formula
+      ? formulaReturnChange
+        ? `Formula (${to.type})`
+        : 'Formula'
+      : to.type;
+    const requiresRecreation =
+      !formulaReturnChange &&
+      !(relationshipTypes.has(fromType) && relationshipTypes.has(toType)) &&
+      (forcedRecreateTypes.has(fromType) || forcedRecreateTypes.has(toType));
+    const change = `${fromType} -> ${toType}`;
     results.push({
       fullName,
       fromType,
       toType,
       path: filepath,
-      warning: `${fullName}: deleting and recreating the field can discard stored data (${fromType} -> ${toType})`,
+      requiresRecreation,
+      warning: requiresRecreation
+        ? `${fullName}: deleting and recreating the field can discard stored data (${change})`
+        : `${fullName}: field type changed (${change})`,
     });
+  };
+  for (const filepath of changed.split('\0').filter(Boolean)) {
+    const fullName = fieldFullName(filepath);
+    if (!fullName || forceIgnore.denies(path.join(options.root, filepath)))
+      continue;
+    // eslint-disable-next-line no-await-in-loop
+    const [fromXml, toXml] = await Promise.all([
+      gitFile(options.root, options.from, filepath),
+      gitFile(options.root, 'HEAD', filepath),
+    ]);
+    if (fromXml && toXml) compare(fullName, filepath, fromXml, toXml);
+    else if (fromXml)
+      removed.set(fullName, [...(removed.get(fullName) ?? []), fromXml]);
+    else if (toXml)
+      added.set(fullName, [
+        ...(added.get(fullName) ?? []),
+        { filepath, xml: toXml },
+      ]);
+  }
+  for (const [fullName, [destination, ...duplicates]] of added) {
+    const from = removed.get(fullName);
+    if (from?.length === 1 && !duplicates.length)
+      compare(fullName, destination.filepath, from[0], destination.xml);
   }
   return results.sort((a, b) => a.fullName.localeCompare(b.fullName));
 }
@@ -272,7 +327,32 @@ function parseManifest(xml: string | undefined): {
   return { manifest, version: data.Package?.version };
 }
 
+function metadataKey(type: string, fullName: string): string {
+  // Metadata API and source filenames can use different spellings of Layout names.
+  if (type === 'Layout') {
+    try {
+      return `${type}#${decodeURIComponent(fullName)}`;
+    } catch {
+      // A literal percent sign can appear in a Layout name.
+    }
+  }
+  return `${type}#${fullName}`;
+}
+
+function hasManifestMember(
+  manifest: Manifest,
+  type: string,
+  fullName: string
+): boolean {
+  const members = manifest.get(type);
+  if (members?.has(fullName)) return true;
+  if (!members || type !== 'Layout') return false;
+  const key = metadataKey(type, fullName);
+  return [...members].some((member) => metadataKey(type, member) === key);
+}
+
 function addManifest(manifest: Manifest, type: string, fullName: string): void {
+  if (hasManifestMember(manifest, type, fullName)) return;
   const members = manifest.get(type) ?? new Set<string>();
   members.add(fullName);
   manifest.set(type, members);
@@ -313,7 +393,7 @@ async function sourceIndex(
   const resolver = new MetadataResolver(undefined, undefined, true);
   const index = new Map<string, SourceComponent>();
   const add = (component: SourceComponent): void => {
-    index.set(`${component.type.name}#${component.fullName}`, component);
+    index.set(metadataKey(component.type.name, component.fullName), component);
     component.getChildren().forEach(add);
   };
   for (const directory of packageDirectories) {
@@ -337,15 +417,16 @@ async function sourcePathsAtRevision(
     'ls-tree',
     '-r',
     '--name-only',
+    '-z',
     revision,
     '--',
     ...packageDirectories.map((directory) => directory.path),
   ]);
   const result = new Map<string, string>();
-  for (const filepath of paths.split('\n').filter(Boolean)) {
+  for (const filepath of paths.split('\0').filter(Boolean)) {
     if (forceIgnore.denies(path.join(root, filepath))) continue;
     const info = metadataInfo(filepath);
-    if (info) result.set(`${info.type}#${info.fullName}`, filepath);
+    if (info) result.set(metadataKey(info.type, info.fullName), filepath);
   }
   return result;
 }
@@ -353,7 +434,7 @@ async function sourcePathsAtRevision(
 class DependencyResolver {
   private readonly metadataByType = new Map<
     string,
-    Map<string, { id: string; fullName: string; managed: boolean }>
+    Map<string, ResolvedMetadata>
   >();
 
   public constructor(
@@ -363,37 +444,57 @@ class DependencyResolver {
 
   public async resolve(fields: FieldTypeChange[]): Promise<{
     dependencies: Dependency[];
-    unresolved: string[];
+    unresolved: DependencyIssue[];
   }> {
-    const customFields = await this.targetCustomFields(fields);
-    const fieldItems = fields
-      .map((field) => customFields.get(field.fullName))
-      .filter(
-        (item): item is { id: string; fullName: string; managed: boolean } =>
-          Boolean(item)
-      );
-    const missingFields = fields
-      .filter((field) => !customFields.has(field.fullName))
-      .map(
-        (field) => `CustomField was not found in the org: ${field.fullName}`
-      );
-    if (missingFields.length)
-      this.diagnostic('Unresolved target CustomFields', missingFields);
-    const fieldNameById = new Map(
-      fieldItems.map((item) => [this.salesforceIdKey(item.id), item.fullName])
-    );
+    const unresolved: DependencyIssue[] = [];
+    const customFields = await this.targetCustomFields(fields, unresolved);
     const seen = new Map<string, Dependency>();
-    const unresolved = [...missingFields];
-    if (!fieldItems.length) return { dependencies: [], unresolved };
-
-    const rows = (await this.conn.tooling
-      .sobject('MetadataComponentDependency')
-      .select(
-        'MetadataComponentId, MetadataComponentType, RefMetadataComponentId'
-      )
-      .where({
-        RefMetadataComponentId: fieldItems.map((item) => item.id),
-      })) as unknown as DependencyRow[];
+    const rows: DependencyRow[] = [];
+    const fieldNameById = new Map<string, string>();
+    for (const field of fields) {
+      const fieldName = field.fullName;
+      const item = customFields.get(fieldName);
+      if (!item) {
+        if (!unresolved.some((issue) => issue.fieldName === fieldName))
+          unresolved.push({
+            fieldName,
+            message: `CustomField was not found in the org: ${fieldName}`,
+          });
+        continue;
+      }
+      const id = this.dependencyQueryId(item.id);
+      fieldNameById.set(this.salesforceIdKey(id), fieldName);
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const result = (await this.conn.tooling
+          .sobject('MetadataComponentDependency')
+          .select(
+            'MetadataComponentId, MetadataComponentType, RefMetadataComponentId'
+          )
+          .where({ RefMetadataComponentId: id })) as unknown as DependencyRow[];
+        if (result.length >= 2000)
+          unresolved.push({
+            fieldName,
+            message: `Tooling API dependency results may be incomplete for ${fieldName} (2,000 record limit)`,
+          });
+        rows.push(
+          ...result.filter(
+            (row) =>
+              this.salesforceIdKey(row.RefMetadataComponentId) ===
+                this.salesforceIdKey(id) &&
+              (field.requiresRecreation ||
+                !autoCleanupTypes.has(row.MetadataComponentType))
+          )
+        );
+      } catch (error) {
+        unresolved.push({
+          fieldName,
+          message: `Unable to query dependencies for ${fieldName}: ${String(
+            error
+          )}`,
+        });
+      }
+    }
     const rowsByType = new Map<string, DependencyRow[]>();
     for (const row of rows) {
       const items = rowsByType.get(row.MetadataComponentType) ?? [];
@@ -406,21 +507,25 @@ class DependencyResolver {
           ? // eslint-disable-next-line no-await-in-loop
             await this.customFieldsByIds(
               typeRows.map((row) => row.MetadataComponentId)
-            )
+            ).catch(() => new Map<string, ResolvedMetadata>())
           : // eslint-disable-next-line no-await-in-loop
             await this.metadata(type);
       for (const row of typeRows) {
-        const item = metadata.get(row.MetadataComponentId);
-        if (!item) {
-          unresolved.push(
-            `Unable to resolve ${type} with id ${row.MetadataComponentId}`
-          );
-          continue;
-        }
         const fieldName = fieldNameById.get(
           this.salesforceIdKey(row.RefMetadataComponentId)
         );
         if (!fieldName) continue;
+        const item =
+          metadata.get(row.MetadataComponentId) ??
+          metadata.get(row.MetadataComponentId.slice(0, 15));
+        if (!item) {
+          if (autoCleanupTypes.has(type)) continue;
+          unresolved.push({
+            fieldName,
+            message: `Unable to resolve ${type} with id ${row.MetadataComponentId} (references ${fieldName})`,
+          });
+          continue;
+        }
         const existing = seen.get(item.id);
         if (existing) {
           if (!existing.fieldNames.includes(fieldName))
@@ -440,8 +545,9 @@ class DependencyResolver {
   }
 
   private async targetCustomFields(
-    fields: FieldTypeChange[]
-  ): Promise<Map<string, { id: string; fullName: string; managed: boolean }>> {
+    fields: FieldTypeChange[],
+    unresolved: DependencyIssue[]
+  ): Promise<Map<string, ResolvedMetadata>> {
     const names = fields
       .map((field) => this.customFieldName(field.fullName))
       .filter((name): name is CustomFieldName => Boolean(name));
@@ -475,12 +581,22 @@ class DependencyResolver {
             fullName: name.fullName,
             where,
           });
-          const result = (await this.conn.tooling
-            .sobject('FieldDefinition')
-            .select(
-              'DurableId, EntityDefinitionId, NamespacePrefix, QualifiedApiName'
-            )
-            .where(where)) as unknown as ToolingFieldDefinitionRow[];
+          const result = (await Promise.resolve(
+            this.conn.tooling
+              .sobject('FieldDefinition')
+              .select(
+                'DurableId, EntityDefinitionId, NamespacePrefix, QualifiedApiName'
+              )
+              .where(where)
+          ).catch((error: unknown) => {
+            unresolved.push({
+              fieldName: name.fullName,
+              message: `Unable to query CustomField ${name.fullName}: ${String(
+                error
+              )}`,
+            });
+            return [];
+          })) as unknown as ToolingFieldDefinitionRow[];
           this.diagnostic('FieldDefinition result', {
             fullName: name.fullName,
             rows: result,
@@ -489,10 +605,7 @@ class DependencyResolver {
         })
       )
     ).flat();
-    const metadata = new Map<
-      string,
-      { id: string; fullName: string; managed: boolean }
-    >();
+    const metadata = new Map<string, ResolvedMetadata>();
     for (const definition of definitions) {
       const objectName = objectNameByEntityId.get(
         this.salesforceIdKey(definition.EntityDefinitionId)
@@ -511,10 +624,7 @@ class DependencyResolver {
     this.diagnostic('Resolved CustomField full names', [
       ...new Set([...metadata.values()].map((item) => item.fullName)),
     ]);
-    const result = new Map<
-      string,
-      { id: string; fullName: string; managed: boolean }
-    >();
+    const result = new Map<string, ResolvedMetadata>();
     for (const name of names) {
       const item = metadata.get(name.fullName);
       if (item) result.set(name.fullName, item);
@@ -524,7 +634,7 @@ class DependencyResolver {
 
   private async customFieldsByIds(
     ids: string[]
-  ): Promise<Map<string, { id: string; fullName: string; managed: boolean }>> {
+  ): Promise<Map<string, ResolvedMetadata>> {
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return new Map();
     this.diagnostic('Dependent CustomField query', {
@@ -561,17 +671,14 @@ class DependencyResolver {
   private customFieldMetadata(
     rows: ToolingCustomFieldRow[],
     entities: EntityDefinitionRow[]
-  ): Map<string, { id: string; fullName: string; managed: boolean }> {
+  ): Map<string, ResolvedMetadata> {
     const objectNameById = new Map(
       entities.map((entity) => [
         this.salesforceIdKey(entity.DurableId),
         entity.QualifiedApiName,
       ])
     );
-    const result = new Map<
-      string,
-      { id: string; fullName: string; managed: boolean }
-    >();
+    const result = new Map<string, ResolvedMetadata>();
     for (const row of rows) {
       const objectName = objectNameById.get(
         this.salesforceIdKey(row.TableEnumOrId)
@@ -587,6 +694,7 @@ class DependencyResolver {
         managed: Boolean(row.NamespacePrefix),
       };
       result.set(row.Id, value);
+      result.set(row.Id.slice(0, 15), value);
       result.set(fullName, value);
     }
     return result;
@@ -609,21 +717,30 @@ class DependencyResolver {
     this.diagnostics?.push(`${label}: ${JSON.stringify(value)}`);
   }
 
+  private dependencyQueryId(id: string): string {
+    if (id.length !== 15) return id;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+    const suffix = [id.slice(0, 5), id.slice(5, 10), id.slice(10)].map(
+      (chunk) => {
+        let mask = 0;
+        for (let index = 0; index < chunk.length; index++)
+          if (/[A-Z]/.test(chunk[index])) mask |= 1 << index;
+        return alphabet[mask];
+      }
+    );
+    return id + suffix.join('');
+  }
+
   private salesforceIdKey(value: string): string {
     return /^(?:00N|01I)[A-Za-z0-9]{12,15}$/.test(value)
       ? value.slice(0, 15)
       : value;
   }
 
-  private async metadata(
-    type: string
-  ): Promise<Map<string, { id: string; fullName: string; managed: boolean }>> {
+  private async metadata(type: string): Promise<Map<string, ResolvedMetadata>> {
     const cached = this.metadataByType.get(type);
     if (cached) return cached;
-    const result = new Map<
-      string,
-      { id: string; fullName: string; managed: boolean }
-    >();
+    const result = new Map<string, ResolvedMetadata>();
     try {
       for (const item of await this.conn.metadata.list({ type })) {
         if (!item.id || !item.fullName) continue;
@@ -633,6 +750,7 @@ class DependencyResolver {
           managed: Boolean(item.namespacePrefix),
         };
         result.set(item.id, value);
+        result.set(item.id.slice(0, 15), value);
         result.set(item.fullName, value);
       }
     } catch {
@@ -751,7 +869,8 @@ function componentFilepath(
       const info = metadataInfo(filepath);
       return (
         info?.type === component.type.name &&
-        info.fullName === component.fullName
+        metadataKey(info.type, info.fullName) ===
+          metadataKey(component.type.name, component.fullName)
       );
     });
 }
@@ -785,14 +904,14 @@ async function writeEmptyFlowReference(
   flows: Set<string>,
   warnings: string[],
   hardBlockers: string[]
-): Promise<void> {
+): Promise<boolean> {
   try {
     const metadata = (parser.parse(content) as FlowMetadataFile).Flow;
     if (!metadata?.label || !metadata.processType) {
       hardBlockers.push(
         `Unable to generate an empty Flow from Git: ${dependency.fullName}`
       );
-      return;
+      return false;
     }
     const flowApiVersion = metadata.apiVersion || apiVersion;
     if (!metadata.apiVersion)
@@ -803,8 +922,6 @@ async function writeEmptyFlowReference(
       warnings.push(
         `${dependency.fullName}: generated a best-effort empty Flow for processType ${metadata.processType}`
       );
-    flows.add(dependency.fullName);
-    addManifest(prePackage, 'Flow', dependency.fullName);
     await writePreDeploySource(
       options,
       preRoot,
@@ -815,12 +932,16 @@ async function writeEmptyFlowReference(
         processType: metadata.processType,
       })
     );
+    flows.add(dependency.fullName);
+    addManifest(prePackage, 'Flow', dependency.fullName);
+    return true;
   } catch (error) {
     hardBlockers.push(
       `Unable to generate an empty Flow from Git: ${dependency.fullName} - ${
         error instanceof Error ? error.message : String(error)
       }`
     );
+    return false;
   }
 }
 
@@ -837,7 +958,6 @@ async function editReferences(
   warnings: string[],
   hardBlockers: string[],
   settings: {
-    editAutoCleanup?: boolean;
     copyUnchanged?: boolean;
     filepaths?: Map<string, string>;
     contents?: Map<string, string>;
@@ -851,9 +971,9 @@ async function editReferences(
     if (dependency.managed) continue;
     if (dependency.restore !== false)
       addManifest(finalPackage, dependency.type, dependency.fullName);
-    if (autoCleanupTypes.has(dependency.type) && !settings.editAutoCleanup)
-      continue;
-    const component = source.get(`${dependency.type}#${dependency.fullName}`);
+    const component = source.get(
+      metadataKey(dependency.type, dependency.fullName)
+    );
     const filepath =
       settings.filepaths?.get(dependency.id) ??
       (component ? componentFilepath(options.root, component) : undefined);
@@ -879,7 +999,7 @@ async function editReferences(
     }
     if (info.type === 'Flow') {
       // eslint-disable-next-line no-await-in-loop
-      await writeEmptyFlowReference(
+      const written = await writeEmptyFlowReference(
         options,
         preRoot,
         filepath,
@@ -891,7 +1011,7 @@ async function editReferences(
         warnings,
         hardBlockers
       );
-      results.push({ path: filepath, changed: true });
+      if (written) results.push({ path: filepath, changed: true });
       continue;
     }
     if (info.type === 'ApexClass') {
@@ -1050,7 +1170,7 @@ function deploymentSteps(
   const relative = (value: string) =>
     path.relative(process.cwd(), value) || '.';
   const steps: DeploymentStep[] = [];
-  const orgFlag = targetOrg ? ` --target-org ${JSON.stringify(targetOrg)}` : '';
+  const orgFlag = targetOrg ? ` --target-org ${shellArgument(targetOrg)}` : '';
   const flowNames = flows
     .map((name) => `--name ${JSON.stringify(name)}`)
     .join(' ');
@@ -1104,7 +1224,7 @@ function dataBackupCommands(
     fieldsByObject.set(objectName, objectFields);
   }
   const orgFlag = targetOrg
-    ? ` --target-org ${JSON.stringify(targetOrg)}`
+    ? ` --target-org ${shellArgument(targetOrg)}`
     : ' --target-org <org>';
   return [...fieldsByObject]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -1122,17 +1242,159 @@ function dataBackupCommands(
     });
 }
 
+type ReferenceEditStep = {
+  fieldName: string;
+  paths: string[];
+  from: string;
+  outputDirectory: string;
+};
+
+function shellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function referenceEditCommand(
+  step: ReferenceEditStep,
+  targetOrg?: string
+): string {
+  return [
+    'sf kit source edit-references',
+    `--from ${shellArgument(step.from)}`,
+    `--field ${shellArgument(step.fieldName)}`,
+    ...step.paths.map((filepath) => `--path ${shellArgument(filepath)}`),
+    `--output-dir ${shellArgument(step.outputDirectory)}`,
+    ...(targetOrg ? [`--target-org ${shellArgument(targetOrg)}`] : []),
+  ].join(' ');
+}
+
+function fieldDependencyMarkdown(
+  fields: FieldTypeChange[],
+  dependencies: FieldDependency[],
+  notes: string[],
+  automaticEdits: Map<string, boolean>
+): string {
+  if (!fields.length) return '';
+  const dependenciesByField = new Map<string, FieldDependency[]>();
+  for (const dependency of dependencies) {
+    for (const fieldName of dependency.fieldNames) {
+      const items = dependenciesByField.get(fieldName) ?? [];
+      items.push(dependency);
+      dependenciesByField.set(fieldName, items);
+    }
+  }
+  return [
+    '<!-- field-dependencies -->',
+    '## Direct field dependencies',
+    '',
+    'Compare these Tooling API results with the field usage in the target org. Auto-cleanup metadata is excluded.',
+    'Edit status describes the generated file. Review it for any remaining references.',
+    '',
+    ...fields.flatMap(({ fullName, requiresRecreation }) => {
+      const items = dependenciesByField.get(fullName) ?? [];
+      return [
+        `### \`${fullName}\``,
+        '',
+        ...items.map(
+          ({ type, fullName: dependencyName, path: filepath, managed }) => {
+            const edited = filepath ? automaticEdits.get(filepath) : undefined;
+            let status = 'Manual review';
+            if (!managed && filepath) {
+              if (!requiresRecreation) status = 'Optional edit';
+              else if (edited === true)
+                status = 'Automatically edited in preDeploy';
+              else if (edited === false)
+                status = 'Copied to preDeploy for manual review';
+            }
+            return `- ${type} \`${dependencyName}\`${
+              filepath ? ` (\`${filepath}\`)` : ''
+            }${managed ? ' (managed)' : ''} — ${status}`;
+          }
+        ),
+        ...(!items.length ? ['- No direct dependencies listed.'] : []),
+        '',
+      ];
+    }),
+    ...notes.map((note) => `- ${note}`),
+    '<!-- /field-dependencies -->',
+    '',
+  ].join('\n');
+}
+
+function instructionMarker(
+  name: string,
+  value: string | ReferenceEditStep
+): string {
+  const encoded = encodeURIComponent(JSON.stringify(value)).replaceAll(
+    '-',
+    '%2D'
+  );
+  return `<!-- ${name} ${encoded} -->`;
+}
+
+function readInstructionMarker(value: string): unknown {
+  try {
+    return JSON.parse(decodeURIComponent(value)) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function remainingReferenceEdits(
+  markdown: string,
+  paths: Set<string>,
+  fields: Set<string>
+): { steps: ReferenceEditStep[]; targetOrg?: string } {
+  const marker = markdown.match(/^<!-- source-delta-target-org (.+) -->$/m);
+  const storedOrg = marker && readInstructionMarker(marker[1]);
+  const steps: ReferenceEditStep[] = [];
+  for (const match of markdown.matchAll(/^<!-- reference-edit (.+) -->$/gm)) {
+    const step = readInstructionMarker(match[1]) as
+      | ReferenceEditStep
+      | undefined;
+    if (
+      !step ||
+      typeof step.fieldName !== 'string' ||
+      typeof step.from !== 'string' ||
+      typeof step.outputDirectory !== 'string' ||
+      !Array.isArray(step.paths)
+    )
+      continue;
+    const remainingPaths = step.paths.filter(
+      (filepath) =>
+        typeof filepath === 'string' &&
+        !(fields.has(step.fieldName) && paths.has(filepath))
+    );
+    if (remainingPaths.length) steps.push({ ...step, paths: remainingPaths });
+  }
+  return {
+    steps,
+    targetOrg: typeof storedOrg === 'string' ? storedOrg : undefined,
+  };
+}
+
 function deploymentInstructionsMarkdown(
   steps: DeploymentStep[],
   fields: FieldTypeChange[],
   outputDirectory: string,
-  targetOrg?: string
+  targetOrg?: string,
+  dependencyMarkdown = '',
+  optionalEdits: ReferenceEditStep[] = []
 ): string {
-  const backupCommands = dataBackupCommands(outputDirectory, fields, targetOrg);
+  const backupCommands = dataBackupCommands(
+    outputDirectory,
+    fields.filter((field) => field.requiresRecreation),
+    targetOrg
+  );
   const fieldList = fields.length
     ? fields.map(
         (field) =>
-          `- \`${field.fullName}\` (\`${field.fromType}\` → \`${field.toType}\`)`
+          `- \`${field.fullName}\` (\`${field.fromType}\` → \`${
+            field.toType
+          }\`)${
+            field.requiresRecreation
+              ? ' — delete and recreate (potential data loss)'
+              : ''
+          }`
       )
     : ['- None'];
   const backupStep = backupCommands.length
@@ -1151,11 +1413,32 @@ function deploymentInstructionsMarkdown(
   return [
     '# Deployment Instructions',
     '',
-    '## Fields with potential data loss',
+    ...(targetOrg
+      ? [instructionMarker('source-delta-target-org', targetOrg), '']
+      : []),
+    '## Field type changes',
     '',
     ...fieldList,
     '',
+    ...(dependencyMarkdown ? [dependencyMarkdown, ''] : []),
+    ...(optionalEdits.length
+      ? [
+          '## Optional reference edits',
+          '',
+          'If references block a field type change, run the applicable commands from the project root. Review the generated preDeploy files and use the updated deployment instructions.',
+          '',
+          ...optionalEdits.flatMap((step) => [
+            instructionMarker('reference-edit', step),
+            '```sh',
+            referenceEditCommand(step, targetOrg),
+            '```',
+            '',
+          ]),
+        ]
+      : []),
     ...backupStep,
+    'Run the deployment steps in order. Wait for each deployment and its source tracking to finish before starting the next command.',
+    '',
     ...steps.flatMap((step, index) => [
       `## ${index + firstDeploymentStep}. ${step.title}`,
       '',
@@ -1278,70 +1561,157 @@ export async function generateSourceDelta(
     const diagnostics: string[] = [];
     const flows = new Set<string>();
     const fields = await detectFieldTypeChanges(options, forceIgnore);
+    const recreate = new Set(
+      fields
+        .filter((field) => field.requiresRecreation)
+        .map((field) => field.fullName)
+    );
+    const fieldDependencies: FieldDependency[] = [];
+    const automaticEditResults = new Map<string, boolean>();
+    const referenceCandidates = new Map<string, Set<string>>();
+    const dependencyNotes = new Set<string>();
 
-    for (const field of fields)
-      addManifest(preDestructive, 'CustomField', field.fullName);
+    for (const field of recreate)
+      addManifest(preDestructive, 'CustomField', field);
 
-    if (fields.length) {
-      if (!options.connection) {
-        hardBlockers.push(
-          '--target-org is required when a field type change is detected'
+    if (fields.length && !options.connection) {
+      if (recreate.size)
+        hardBlockers.push('--target-org is required for field recreation');
+      if (fields.length > recreate.size)
+        warnings.push(
+          'Specify --target-org to check field dependencies and generate optional reference edits'
         );
-      } else {
-        const source = await sourceIndex(
-          options.root,
-          options.packageDirectories
+      dependencyNotes.add(
+        'Field dependencies were not checked. Specify --target-org to query the target org.'
+      );
+    }
+
+    if (fields.length && options.connection) {
+      const source = await sourceIndex(
+        options.root,
+        options.packageDirectories
+      );
+      const dependencyResolver = new DependencyResolver(
+        options.connection,
+        options.verbose ? diagnostics : undefined
+      );
+      const resolved = await dependencyResolver
+        .resolve(fields)
+        .catch((error: unknown) => ({
+          dependencies: [],
+          unresolved: fields.map(({ fullName: fieldName }) => ({
+            fieldName,
+            message: `Unable to resolve dependencies for ${fieldName}: ${String(
+              error
+            )}`,
+          })),
+        }));
+      for (const { fieldName, message } of resolved.unresolved) {
+        (recreate.has(fieldName) ? hardBlockers : warnings).push(message);
+        dependencyNotes.add(message);
+      }
+
+      const isScheduledForDeletion = (dependency: Dependency) =>
+        hasManifestMember(
+          destructiveData.manifest,
+          dependency.type,
+          dependency.fullName
         );
-        const dependencyResolver = new DependencyResolver(
-          options.connection,
-          options.verbose ? diagnostics : undefined
-        );
-        const resolved = await dependencyResolver.resolve(fields);
-        hardBlockers.push(...resolved.unresolved);
-        const isScheduledForDeletion = (dependency: Dependency) =>
-          destructiveData.manifest
-            .get(dependency.type)
-            ?.has(dependency.fullName) ?? false;
-        const needsRevisionPaths = resolved.dependencies.some(
-          (dependency) =>
-            isScheduledForDeletion(dependency) &&
-            !source.has(`${dependency.type}#${dependency.fullName}`)
-        );
-        const revisionPaths = needsRevisionPaths
-          ? await sourcePathsAtRevision(
-              options.root,
-              options.from,
-              options.packageDirectories,
-              forceIgnore
-            )
-          : new Map<string, string>();
-        const dependencyFilepaths = new Map<string, string>();
-        for (const dependency of resolved.dependencies) {
-          if (dependency.managed) {
+      const revisionPaths = resolved.dependencies.some(
+        (dependency) =>
+          !autoCleanupTypes.has(dependency.type) &&
+          isScheduledForDeletion(dependency)
+      )
+        ? await sourcePathsAtRevision(
+            options.root,
+            options.from,
+            options.packageDirectories,
+            forceIgnore
+          )
+        : new Map<string, string>();
+      const dependencyFilepaths = new Map<string, string>();
+      const automaticEdits: Dependency[] = [];
+      for (const dependency of resolved.dependencies) {
+        const { type, fullName, managed, fieldNames } = dependency;
+        const key = metadataKey(type, fullName);
+        const component = source.get(key);
+        const scheduledForDeletion = isScheduledForDeletion(dependency);
+        const requiredFields = fieldNames.filter((name) => recreate.has(name));
+        if (autoCleanupTypes.has(type)) {
+          if (
+            requiredFields.length &&
+            !managed &&
+            component &&
+            !scheduledForDeletion
+          )
+            addManifest(packageData.manifest, type, fullName);
+          continue;
+        }
+        const filepath = component
+          ? componentFilepath(options.root, component)
+          : scheduledForDeletion
+          ? revisionPaths.get(key)
+          : undefined;
+        const editablePath =
+          filepath && !forceIgnore.denies(path.join(options.root, filepath))
+            ? filepath
+            : undefined;
+        fieldDependencies.push({
+          type,
+          fullName,
+          managed,
+          fieldNames: fieldNames.sort(),
+          path: editablePath,
+        });
+
+        if (requiredFields.length) {
+          if (managed)
             hardBlockers.push(
-              `Managed dependency cannot be changed: ${dependency.type}:${dependency.fullName}`
+              `Managed dependency cannot be changed: ${type}:${fullName}`
             );
-            continue;
-          }
-          const key = `${dependency.type}#${dependency.fullName}`;
-          const scheduledForDeletion = isScheduledForDeletion(dependency);
-          dependency.restore = !scheduledForDeletion;
-          if (!source.has(key) && scheduledForDeletion) {
-            const filepath = revisionPaths.get(key);
-            if (filepath) dependencyFilepaths.set(dependency.id, filepath);
-            else
+          else {
+            if (!component && !editablePath)
               hardBlockers.push(
-                `Dependency cannot be loaded from Git revision ${options.from}: ${dependency.type}:${dependency.fullName}`
+                scheduledForDeletion
+                  ? `Dependency cannot be loaded from Git revision ${options.from}: ${type}:${fullName}`
+                  : `Dependency cannot be restored from Git: ${type}:${fullName}`
               );
-          } else if (!source.has(key)) {
-            hardBlockers.push(
-              `Dependency cannot be restored from Git: ${dependency.type}:${dependency.fullName}`
-            );
+            if (!component && editablePath)
+              dependencyFilepaths.set(dependency.id, editablePath);
+            automaticEdits.push({
+              ...dependency,
+              fieldNames: requiredFields,
+              restore: !scheduledForDeletion,
+            });
           }
         }
-        await editReferences(
+
+        const optionalFields = fieldNames.filter((name) => !recreate.has(name));
+        if (!optionalFields.length) continue;
+        if (managed || !editablePath) {
+          const reason = managed
+            ? 'Managed dependency requires review if it blocks a field type change'
+            : 'Dependency has no editable project source path';
+          manualReview.push({
+            path: editablePath ?? `${type}:${fullName}`,
+            reason,
+          });
+          dependencyNotes.add(
+            `${type}:${fullName} (${optionalFields.join(', ')}) — ${reason}`
+          );
+          continue;
+        }
+        for (const fieldName of optionalFields) {
+          const candidatePaths =
+            referenceCandidates.get(fieldName) ?? new Set<string>();
+          candidatePaths.add(editablePath);
+          referenceCandidates.set(fieldName, candidatePaths);
+        }
+      }
+      if (automaticEdits.length) {
+        const edited = await editReferences(
           options,
-          resolved.dependencies,
+          automaticEdits,
           source,
           version,
           packageData.manifest,
@@ -1352,8 +1722,25 @@ export async function generateSourceDelta(
           hardBlockers,
           { filepaths: dependencyFilepaths }
         );
+        for (const item of edited)
+          automaticEditResults.set(item.path, item.changed);
       }
     }
+
+    fieldDependencies.sort(
+      (a, b) =>
+        a.type.localeCompare(b.type) || a.fullName.localeCompare(b.fullName)
+    );
+    const optionalEdits = [...referenceCandidates]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(
+        ([fieldName, filepaths]): ReferenceEditStep => ({
+          fieldName,
+          paths: [...filepaths].sort(),
+          from: options.from,
+          outputDirectory: path.relative(options.root, outputDirectory),
+        })
+      );
 
     await fs.outputFile(
       path.join(deployRoot, 'package.xml'),
@@ -1421,7 +1808,14 @@ export async function generateSourceDelta(
         instructionSteps,
         fields,
         outputDirectory,
-        options.targetOrg
+        options.targetOrg,
+        fieldDependencyMarkdown(
+          fields,
+          fieldDependencies,
+          [...dependencyNotes].sort(),
+          automaticEditResults
+        ),
+        optionalEdits
       )
     );
     return {
@@ -1429,6 +1823,10 @@ export async function generateSourceDelta(
       deploymentInstructions,
       diagnostics,
       fieldTypeChanges: fields,
+      fieldDependencies,
+      optionalReferenceEditSteps: optionalEdits.map((step) =>
+        referenceEditCommand(step, options.targetOrg)
+      ),
       flows: sortedFlows,
       manualReview,
       warnings,
@@ -1653,7 +2051,7 @@ export async function editSourceReferences(
       throw new SfError(
         `Path was not found in preDeploy, revision ${options.from}, or the working tree: ${filepath}`
       );
-    const component = source.get(`${info.type}#${info.fullName}`);
+    const component = source.get(metadataKey(info.type, info.fullName));
     const resolvedPath = component
       ? componentFilepath(options.root, component)
       : undefined;
@@ -1663,8 +2061,11 @@ export async function editSourceReferences(
       throw new SfError(
         `Metadata could not be resolved from path: ${filepath}`
       );
-    const scheduledForDeletion =
-      postDestructiveData.manifest.get(info.type)?.has(info.fullName) ?? false;
+    const scheduledForDeletion = hasManifestMember(
+      postDestructiveData.manifest,
+      info.type,
+      info.fullName
+    );
     if (!component && !scheduledForDeletion && input.source !== 'preDeploy')
       throw new SfError(
         `Metadata was not found at HEAD and is not in deploy/destructiveChangesPost.xml: ${info.type}:${info.fullName}`
@@ -1732,7 +2133,6 @@ export async function editSourceReferences(
     warnings,
     hardBlockers,
     {
-      editAutoCleanup: true,
       copyUnchanged: true,
       filepaths: dependencyFilepaths,
       contents: dependencyContents,
@@ -1778,6 +2178,22 @@ export async function editSourceReferences(
   );
   const hasPreDestructive = hasManifestMembers(preDestructiveData.manifest);
   const hasPostDestructive = hasManifestMembers(postDestructiveData.manifest);
+  const deploymentInstructions = path.join(
+    outputDirectory,
+    'deploymentInstructions.md'
+  );
+  const previousInstructions = (await fs.pathExists(deploymentInstructions))
+    ? await fs.readFile(deploymentInstructions, 'utf8')
+    : '';
+  const dependencyMarkdown = previousInstructions.match(
+    /<!-- field-dependencies -->[\s\S]*?<!-- \/field-dependencies -->/
+  )?.[0];
+  const previousEdits = remainingReferenceEdits(
+    previousInstructions,
+    new Set(paths.map((item) => item.path)),
+    new Set(selectedFields)
+  );
+  const targetOrg = options.targetOrg ?? previousEdits.targetOrg;
   const instructionSteps = deploymentSteps(
     outputDirectory,
     true,
@@ -1785,20 +2201,18 @@ export async function editSourceReferences(
     hasPreDestructive,
     hasPostDestructive,
     sortedFlows,
-    options.targetOrg
+    targetOrg
   );
   const deploySteps = instructionSteps.map((step) => step.command);
-  const deploymentInstructions = path.join(
-    outputDirectory,
-    'deploymentInstructions.md'
-  );
   await fs.outputFile(
     deploymentInstructions,
     deploymentInstructionsMarkdown(
       instructionSteps,
       fields,
       outputDirectory,
-      options.targetOrg
+      targetOrg,
+      dependencyMarkdown,
+      previousEdits.steps
     )
   );
 

@@ -149,8 +149,96 @@ describe('source edit references', () => {
       result.deploymentInstructions,
       'utf8'
     );
-    expect(instructions).to.include('--target-org "production"');
+    expect(instructions).to.include("--target-org 'production'");
     expect(instructions).to.include('Remove field references');
+  });
+
+  it('retains an org override after all reference edits', async () => {
+    const outputDirectory = path.join(root, 'output');
+    const instructionsPath = path.join(
+      outputDirectory,
+      'deploymentInstructions.md'
+    );
+    const steps = [
+      {
+        fieldName: 'Line__c.Other__c',
+        paths: [flexiPath, summaryPath, layoutPath],
+      },
+      { fieldName: 'Line__c.Value__c', paths: [flexiPath] },
+    ];
+    await fs.outputFile(
+      instructionsPath,
+      [
+        `<!-- source-delta-target-org ${encodeURIComponent(
+          JSON.stringify('production')
+        )} -->`,
+        ...steps.map(
+          (step) =>
+            `<!-- reference-edit ${encodeURIComponent(
+              JSON.stringify({
+                ...step,
+                from: 'HEAD~1',
+                outputDirectory: 'output',
+              })
+            )} -->`
+        ),
+      ].join('\n')
+    );
+    const options = {
+      root,
+      outputDirectory,
+      packageDirectories: [{ path: 'force-app' }],
+      from: 'HEAD~1',
+    };
+    const first = await editSourceReferences({
+      ...options,
+      fields: ['Line__c.Value__c'],
+      paths: [flexiPath],
+    });
+    expect(
+      first.deploySteps.every((command) =>
+        command.includes("--target-org 'production'")
+      )
+    ).to.equal(true);
+    const updated = await fs.readFile(instructionsPath, 'utf8');
+    expect(updated.match(/<!-- reference-edit /g)).to.have.length(1);
+    expect(updated).to.include("--field 'Line__c.Other__c'");
+    for (const filepath of [flexiPath, summaryPath, layoutPath])
+      expect(updated).to.include(`--path '${filepath}'`);
+
+    await editSourceReferences({
+      ...options,
+      paths: [summaryPath],
+      fields: ['Line__c.Other__c'],
+      targetOrg: 'override',
+    });
+    const partiallyEdited = await fs.readFile(instructionsPath, 'utf8');
+    expect(partiallyEdited).to.include("--target-org 'override'");
+    expect(partiallyEdited).not.to.include("--target-org 'production'");
+    expect(partiallyEdited).not.to.include(`--path '${summaryPath}'`);
+    const completed = await editSourceReferences({
+      ...options,
+      paths: [flexiPath, layoutPath],
+      fields: ['Line__c.Other__c'],
+    });
+    expect(
+      completed.deploySteps.every((command) =>
+        command.includes("--target-org 'override'")
+      )
+    ).to.equal(true);
+    expect(await fs.readFile(instructionsPath, 'utf8')).not.to.include(
+      '<!-- reference-edit '
+    );
+    const rerun = await editSourceReferences({
+      ...options,
+      paths: [flexiPath],
+      fields: ['Line__c.Other__c'],
+    });
+    expect(
+      rerun.deploySteps.every((command) =>
+        command.includes("--target-org 'override'")
+      )
+    ).to.equal(true);
   });
 
   it('continues editing an existing pre-deploy file without force', async () => {

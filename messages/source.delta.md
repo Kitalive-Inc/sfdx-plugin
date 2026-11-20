@@ -1,6 +1,6 @@
 # summary
 
-Generate a Git delta deployment with unsupported CustomField type conversion handling
+Generate a Git delta deployment with field type change detection and optional reference edits
 
 # flags.from.summary
 

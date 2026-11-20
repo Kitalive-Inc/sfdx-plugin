@@ -740,7 +740,9 @@ _See code: [src/commands/kit/script/execute.ts](https://github.com/Kitalive-Inc/
 
 ## `sf kit source delta`
 
-Generate a Git delta deployment with unsupported CustomField type conversion handling
+Generate a Git delta deployment with field type change detection and optional reference edits
+
+The command reports CustomField type changes. For conversions handled by deleting and recreating a field, it prepares the existing pre-deployment artifacts. With a target org, it queries direct field dependencies and includes optional `sf kit source edit-references` commands in `deploymentInstructions.md` for other conversions. Use those commands when references block a deployment. Without a target org, dependency discovery is skipped and field recreation is reported as blocked.
 
 ```
 USAGE

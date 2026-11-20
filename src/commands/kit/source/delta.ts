@@ -40,7 +40,10 @@ export default class SourceDelta extends SfCommand<SourceDeltaResult> {
   };
 
   public async run(): Promise<SourceDeltaResult> {
-    const { flags } = await this.parse(SourceDelta);
+    const { flags, raw } = await this.parse(SourceDelta);
+    const targetOrgInput = raw.find(
+      (token) => token.type === 'flag' && token.flag === 'target-org'
+    )?.input;
     const projectConfig =
       (await this.project!.resolveProjectConfig()) as ProjectConfig;
     const packageDirectories = projectConfig.packageDirectories ?? [];
@@ -56,7 +59,7 @@ export default class SourceDelta extends SfCommand<SourceDeltaResult> {
       apiVersion: flags['api-version'] ?? projectConfig.sourceApiVersion,
       force: flags.force,
       verbose: flags.verbose,
-      targetOrg: flags['target-org']?.getUsername(),
+      targetOrg: targetOrgInput ?? flags['target-org']?.getUsername(),
       connection,
     });
 
