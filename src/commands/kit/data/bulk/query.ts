@@ -122,11 +122,17 @@ export default class QueryCommand extends SfCommand<
         }
       }
 
-      await this.writeCsvStream(
-        streamedRows(),
-        file ? fs.createWriteStream(file) : process.stdout
-      );
-      this.spinner.stop(`${recordCount} records`);
+      if (file) {
+        await this.writeCsvStream(streamedRows(), fs.createWriteStream(file));
+        this.spinner.stop(`${recordCount} records`);
+      } else {
+        // The active spinner buffers stdout writes and delays their callbacks.
+        this.spinner.stop('streaming results');
+        await this.writeCsvStream(streamedRows(), process.stdout);
+        const separator =
+          process.stdout.isTTY && process.stderr.isTTY ? '\n' : '';
+        this.logToStderr(`${separator}${recordCount} records`);
+      }
       return { recordCount };
     } catch (e) {
       this.spinner.stop('error');
@@ -138,11 +144,20 @@ export default class QueryCommand extends SfCommand<
     rows: Iterable<JsonMap> | AsyncIterable<JsonMap>,
     stream: Writable
   ) {
+    // Give pipeline a per-query destination so its listeners stay off stdout.
+    const destination =
+      stream === process.stdout
+        ? new Writable({
+            write(chunk: Buffer, encoding, callback) {
+              stream.write(chunk, encoding, callback);
+            },
+          })
+        : stream;
+
     await pipeline(
       Readable.from(rows),
       format({ headers: true, writeBOM: true }),
-      stream,
-      { end: stream !== process.stdout }
+      destination
     );
   }
 

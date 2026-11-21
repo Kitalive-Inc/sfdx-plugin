@@ -19,9 +19,11 @@ describe('kit data bulk query', () => {
   let writeCsvStream: any;
   let streamedCsvRows: unknown[];
   let spinner: any;
+  let logToStderr: any;
   beforeEach(async () => {
     await $$.stubAuths(testOrg);
     spinner = stubSpinner($$.SANDBOX);
+    logToStderr = $$.SANDBOX.stub(Command.prototype, 'logToStderr');
     bulkQuery = $$.SANDBOX.stub(Command.prototype, 'bulkQuery').callsFake(
       (conn, query) => {
         switch (query) {
@@ -72,7 +74,9 @@ describe('kit data bulk query', () => {
     const result = await Command.run(['-o', 'test@foo.bar', '-q', validQuery]);
     expect(bulkQueryStream.args[0][1]).to.eq(validQuery);
     expect(result).to.eql({ recordCount: 1 });
-    expect(spinner.stop.args[0][0]).to.eq('1 records');
+    expect(spinner.stop.calledBefore(writeCsvStream)).to.be.true;
+    expect(spinner.stop.args[0][0]).to.eq('streaming results');
+    expect(logToStderr.lastCall.args[0]).to.match(/^\n?1 records$/);
   });
 
   it('outputs object field labels', async () => {
@@ -192,7 +196,7 @@ describe('kit data bulk query', () => {
     ]);
     expect(getQuery.args[0]).to.eql([undefined, 'path/to/query.soql']);
     expect(bulkQueryStream.args[0][1]).to.eq(validQuery);
-    expect(spinner.stop.args[0][0]).to.eq('1 records');
+    expect(logToStderr.lastCall.args[0]).to.match(/^\n?1 records$/);
   });
 
   it('empty', async () => {
@@ -211,7 +215,7 @@ describe('kit data bulk query', () => {
       expect.fail('No error occurred');
     } catch (e) {
       expect((e as Error).message).to.contain('disk full');
-      expect(spinner.stop.args[0][0]).to.eq('error');
+      expect(logToStderr.lastCall.args[0]).to.contain('disk full');
     }
   });
 
@@ -236,7 +240,7 @@ describe('kit data bulk query', () => {
       '--all',
     ]);
     expect(bulkQueryStream.args[0][2]).to.eql({ all: true, wait: 10 });
-    expect(spinner.stop.args[0][0]).to.eq('1 records');
+    expect(logToStderr.lastCall.args[0]).to.match(/^\n?1 records$/);
   });
 
   it('requires either query or query-file', async () => {
@@ -327,6 +331,7 @@ describe('kit data bulk query field labels', () => {
 });
 
 describe('kit data bulk query CSV stream', () => {
+  const $$ = new TestContext();
   const command = Object.create(Command.prototype) as Command;
 
   it('writes the header and BOM once across streamed rows', async () => {
@@ -348,6 +353,30 @@ describe('kit data bulk query CSV stream', () => {
       '\ufeffId,Name\n001,First\n002,Second'
     );
     expect(stream.writableFinished).to.be.true;
+  });
+
+  it('keeps stdout open without adding listeners across CSV writes', async () => {
+    const chunks: Buffer[] = [];
+    const stdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        setImmediate(callback);
+      },
+    });
+    const stdoutStub = $$.SANDBOX.stub(process, 'stdout').get(() => stdout);
+
+    try {
+      await command.writeCsvStream([{ Id: '001' }], process.stdout);
+      await command.writeCsvStream([{ Id: '002' }], process.stdout);
+    } finally {
+      stdoutStub.restore();
+    }
+
+    expect(Buffer.concat(chunks).toString('utf8')).to.eq(
+      '\ufeffId\n001\ufeffId\n002'
+    );
+    expect(stdout.writableEnded).to.be.false;
+    expect(stdout.eventNames()).to.eql([]);
   });
 
   it('propagates a destination write error', async () => {
