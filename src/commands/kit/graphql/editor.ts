@@ -1,8 +1,9 @@
+import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { Messages, SFDX_HTTP_HEADERS } from '@salesforce/core';
+import { Flags } from '@salesforce/sf-plugins-core';
 import { EnvHttpProxyAgent, fetch } from 'undici';
 import { ServerCommand } from '../../../server.js';
-import { getScriptDir } from '../../../utils.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages(
@@ -15,19 +16,30 @@ export default class GraphqlEditor extends ServerCommand {
   public static readonly description = messages.getMessage('description');
   public static readonly examples = messages.getMessages('examples');
 
-  public static readonly flags = ServerCommand.flags;
+  public static readonly flags = {
+    ...ServerCommand.flags,
+    'no-introspection': Flags.boolean({
+      summary: messages.getMessage('flags.no-introspection.summary'),
+    }),
+  };
 
   public async run(): Promise<void> {
     const { flags } = await this.parse(GraphqlEditor);
     const conn = flags['target-org'].getConnection(flags['api-version']);
+    const template = await readFile(
+      new URL('../../../../public/graphql/index.html', import.meta.url),
+      'utf8'
+    );
+    const html = template.replace(
+      '__AUTO_INTROSPECTION__',
+      String(!flags['no-introspection'])
+    );
 
     const endpoint = `/services/data/v${conn.version}/graphql`;
     const dispatcher = new EnvHttpProxyAgent();
     this.serve(flags, (app) => {
       app.get('/', (req, res) => {
-        res.sendFile('index.html', {
-          root: getScriptDir(import.meta.url) + '/../../../../public/graphql',
-        });
+        res.type('html').send(html);
       });
 
       app.post('/api/graphql', async (req, res) => {

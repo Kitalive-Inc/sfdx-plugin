@@ -450,7 +450,7 @@ Open the GraphQL Editor in a browser
 ```
 USAGE
   $ sf kit graphql editor -o <value> [--json] [--flags-dir <value>] [-b chrome|firefox|edge] [-p <value>] [--api-version
-    <value>]
+    <value>] [--no-introspection]
 
 FLAGS
   -b, --browser=<option>     browser to use
@@ -459,6 +459,7 @@ FLAGS
                              configuration variable is already set.
   -p, --port=<value>         [default: 3000] local server port number
       --api-version=<value>  Override the api version used for api requests made by this command
+      --no-introspection     Skip automatic schema loading at startup
 
 GLOBAL FLAGS
   --flags-dir=<value>  Import flag values from a directory.
@@ -473,6 +474,8 @@ EXAMPLES
   $ sf kit graphql editor
 
   $ sf kit graphql editor --port 8080
+
+  $ sf kit graphql editor --no-introspection
 ```
 
 _See code: [src/commands/kit/graphql/editor.ts](https://github.com/Kitalive-Inc/sfdx-plugin/blob/v1.2.0-rc.3/src/commands/kit/graphql/editor.ts)_

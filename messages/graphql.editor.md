@@ -10,8 +10,13 @@ It can interact with Salesforce GraphQL API using [GraphiQL](https://github.com/
 
 local server port number
 
+# flags.no-introspection.summary
+
+Skip automatic schema loading at startup
+
 # examples
 
 - <%= config.bin %> <%= command.id %>
 - <%= config.bin %> <%= command.id %> --port 8080
+- <%= config.bin %> <%= command.id %> --no-introspection
 

@@ -18,6 +18,22 @@
 
       #graphiql {
         height: 100dvh;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .load-schema {
+        align-self: flex-start;
+        margin: 0.5rem;
+      }
+
+      .editor {
+        flex: 1;
+        min-height: 0;
+      }
+
+      .editor[data-schema-deferred] .graphiql-status-bar {
+        display: none;
       }
 
       .loading {
@@ -70,16 +86,42 @@
         url: '/api/graphql',
       });
       const plugins = [HISTORY_PLUGIN, explorerPlugin()];
+      const container = document.getElementById('graphiql');
 
       function App() {
-        return React.createElement(GraphiQL, {
-          fetcher,
-          plugins,
-          defaultEditorToolsVisibility: true,
-        });
+        const [introspection, setIntrospection] = React.useState(
+          container.dataset.autoIntrospection === 'true'
+        );
+
+        return React.createElement(
+          React.Fragment,
+          null,
+          !introspection &&
+            React.createElement(
+              'button',
+              {
+                className: 'load-schema',
+                type: 'button',
+                onClick: () => setIntrospection(true),
+              },
+              'Load schema'
+            ),
+          React.createElement(
+            'div',
+            {
+              className: 'editor',
+              'data-schema-deferred': introspection ? undefined : '',
+            },
+            React.createElement(GraphiQL, {
+              fetcher,
+              plugins,
+              schema: introspection ? undefined : null,
+              defaultEditorToolsVisibility: true,
+            })
+          )
+        );
       }
 
-      const container = document.getElementById('graphiql');
       const root = ReactDOM.createRoot(container);
       root.render(React.createElement(App));
 
@@ -89,7 +131,7 @@
     </script>
   </head>
   <body>
-    <div id="graphiql">
+    <div id="graphiql" data-auto-introspection="__AUTO_INTROSPECTION__">
       <div class="loading">Loading…</div>
     </div>
   </body>
