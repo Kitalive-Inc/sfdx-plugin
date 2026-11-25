@@ -39,6 +39,7 @@ USAGE
 * [`sf kit flow delete`](#sf-kit-flow-delete)
 * [`sf kit flow generate`](#sf-kit-flow-generate)
 * [`sf kit graphql editor`](#sf-kit-graphql-editor)
+* [`sf kit graphql schema`](#sf-kit-graphql-schema)
 * [`sf kit layout assignments deploy`](#sf-kit-layout-assignments-deploy)
 * [`sf kit layout assignments retrieve`](#sf-kit-layout-assignments-retrieve)
 * [`sf kit metadata dependencies`](#sf-kit-metadata-dependencies)
@@ -450,7 +451,7 @@ Open the GraphQL Editor in a browser
 ```
 USAGE
   $ sf kit graphql editor -o <value> [--json] [--flags-dir <value>] [-b chrome|firefox|edge] [-p <value>] [--api-version
-    <value>] [--no-introspection]
+    <value>] [--no-introspection | --schema-file <value>]
 
 FLAGS
   -b, --browser=<option>     browser to use
@@ -460,6 +461,7 @@ FLAGS
   -p, --port=<value>         [default: 3000] local server port number
       --api-version=<value>  Override the api version used for api requests made by this command
       --no-introspection     Skip automatic schema loading at startup
+      --schema-file=<value>  Load GraphQL introspection JSON from a local file
 
 GLOBAL FLAGS
   --flags-dir=<value>  Import flag values from a directory.
@@ -476,9 +478,24 @@ EXAMPLES
   $ sf kit graphql editor --port 8080
 
   $ sf kit graphql editor --no-introspection
+
+  $ sf kit graphql editor --schema-file schema.json
 ```
 
 _See code: [src/commands/kit/graphql/editor.ts](https://github.com/Kitalive-Inc/sfdx-plugin/blob/v1.2.0-rc.3/src/commands/kit/graphql/editor.ts)_
+
+## `sf kit graphql schema`
+
+Download the Salesforce GraphQL schema to a file.
+
+```sh
+sf kit graphql schema --target-org my-org --output-file schema.json
+sf kit graphql editor --target-org my-org --schema-file schema.json
+```
+
+Choose an output file in an existing directory. The editor uses the saved schema for completion and documentation and sends queries to the specified org. Use a schema downloaded for the same org, user, and API version.
+
+With `--schema-file`, operation name `IntrospectionQuery` is reserved for loading the saved schema.
 
 ## `sf kit layout assignments deploy`
 

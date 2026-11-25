@@ -14,9 +14,18 @@ local server port number
 
 Skip automatic schema loading at startup
 
+# flags.schema-file.summary
+
+Load GraphQL introspection JSON from a local file
+
+# error.schema-file
+
+Unable to read the GraphQL schema file.
+
 # examples
 
 - <%= config.bin %> <%= command.id %>
 - <%= config.bin %> <%= command.id %> --port 8080
 - <%= config.bin %> <%= command.id %> --no-introspection
+- <%= config.bin %> <%= command.id %> --schema-file schema.json
 
