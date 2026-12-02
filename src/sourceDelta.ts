@@ -12,6 +12,7 @@ import fs from 'fs-extra';
 import sgd from 'sfdx-git-delta';
 import { stubApexMethods } from './apex.js';
 import { emptyFlowXml } from './flow.js';
+import { chunk as chunkArray } from './utils.js';
 
 const execFileAsync = promisify(execFile);
 const namespace = 'http://soap.sforce.com/2006/04/metadata';
@@ -126,6 +127,14 @@ type ToolingFieldDefinitionRow = {
   EntityDefinitionId: string;
   NamespacePrefix?: string;
   QualifiedApiName: string;
+};
+
+type ToolingFlowRow = { Id: string; DefinitionId: string };
+
+type ToolingFlowDefinitionRow = {
+  Id: string;
+  DeveloperName: string;
+  NamespacePrefix?: string | null;
 };
 
 type CustomFieldName = {
@@ -502,14 +511,8 @@ class DependencyResolver {
       rowsByType.set(row.MetadataComponentType, items);
     }
     for (const [type, typeRows] of rowsByType) {
-      const metadata =
-        type === 'CustomField'
-          ? // eslint-disable-next-line no-await-in-loop
-            await this.customFieldsByIds(
-              typeRows.map((row) => row.MetadataComponentId)
-            ).catch(() => new Map<string, ResolvedMetadata>())
-          : // eslint-disable-next-line no-await-in-loop
-            await this.metadata(type);
+      // eslint-disable-next-line no-await-in-loop
+      const metadata = await this.dependencyMetadata(type, typeRows);
       for (const row of typeRows) {
         const fieldName = fieldNameById.get(
           this.salesforceIdKey(row.RefMetadataComponentId)
@@ -542,6 +545,94 @@ class DependencyResolver {
       }
     }
     return { dependencies: [...seen.values()], unresolved };
+  }
+
+  private async dependencyMetadata(
+    type: string,
+    rows: DependencyRow[]
+  ): Promise<Map<string, ResolvedMetadata>> {
+    if (type === 'CustomField') {
+      return this.customFieldsByIds(
+        rows.map((row) => row.MetadataComponentId)
+      ).catch(() => new Map<string, ResolvedMetadata>());
+    }
+    if (type === 'Flow') {
+      return this.flowsByIds(rows.map((row) => row.MetadataComponentId));
+    }
+    return this.metadata(type);
+  }
+
+  private async flowsByIds(
+    ids: string[]
+  ): Promise<Map<string, ResolvedMetadata>> {
+    const versionIds = ids.filter((id) =>
+      /^301[A-Za-z0-9]{12}(?:[A-Za-z0-9]{3})?$/.test(id)
+    );
+    const versions = await this.flowRowsByIds<ToolingFlowRow>(
+      'Flow',
+      'Id, DefinitionId',
+      versionIds
+    );
+    const definitions = await this.flowRowsByIds<ToolingFlowDefinitionRow>(
+      'FlowDefinition',
+      'Id, DeveloperName, NamespacePrefix',
+      versions.map((version) => version.DefinitionId)
+    );
+    const byDefinitionId = new Map<string, ResolvedMetadata>();
+    const byName = new Map<string, ResolvedMetadata>();
+    for (const { Id, DeveloperName, NamespacePrefix } of definitions) {
+      const fullName = NamespacePrefix
+        ? `${NamespacePrefix}__${DeveloperName}`
+        : DeveloperName;
+      const item = { id: Id, fullName, managed: Boolean(NamespacePrefix) };
+      byDefinitionId.set(Id.slice(0, 15), item);
+      byName.set(fullName, item);
+    }
+    const result = new Map<string, ResolvedMetadata>();
+    for (const version of versions) {
+      const item = byDefinitionId.get(version.DefinitionId.slice(0, 15));
+      if (item) result.set(version.Id.slice(0, 15), item);
+    }
+    const missingIds = [...new Set(ids)].filter(
+      (id) => !result.has(id.slice(0, 15))
+    );
+    if (missingIds.length) {
+      const listed = await this.metadata('Flow');
+      for (const id of missingIds) {
+        const idKey = id.slice(0, 15);
+        const item = listed.get(id) ?? listed.get(idKey);
+        if (!item) continue;
+        const resolved = byName.get(item.fullName) ?? item;
+        byName.set(item.fullName, resolved);
+        result.set(idKey, resolved);
+      }
+    }
+    return result;
+  }
+
+  private async flowRowsByIds<Row>(
+    type: 'Flow' | 'FlowDefinition',
+    fields: string,
+    ids: string[]
+  ): Promise<Row[]> {
+    const rows: Row[] = [];
+    const uniqueIds = [...new Set(ids.map((id) => this.dependencyQueryId(id)))];
+    for (const batch of chunkArray(uniqueIds, 200)) {
+      const where = { Id: batch };
+      this.diagnostic(`${type} query`, { where });
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const result = (await this.conn.tooling
+          .sobject(type)
+          .select(fields)
+          .where(where)) as unknown as Row[];
+        this.diagnostic(`${type} result`, result);
+        rows.push(...result);
+      } catch (error) {
+        this.diagnostic(`${type} query failed`, String(error));
+      }
+    }
+    return rows;
   }
 
   private async targetCustomFields(

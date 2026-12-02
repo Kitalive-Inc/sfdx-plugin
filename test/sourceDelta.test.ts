@@ -52,7 +52,10 @@ type DependencyRow = {
 function sourceDeltaConnection(
   metadataList: (query: { type: string }) => Promise<any[]> = async () => [],
   dependencies: DependencyRow[] = [],
-  onToolingQuery?: (type: string, where: Record<string, unknown>) => void
+  onToolingQuery?: (
+    type: string,
+    where: Record<string, unknown>
+  ) => unknown[] | void
 ): any {
   return {
     metadata: { list: metadataList },
@@ -60,7 +63,8 @@ function sourceDeltaConnection(
       sobject: (type: string) => ({
         select: () => ({
           where: async (where: Record<string, unknown>) => {
-            onToolingQuery?.(type, where);
+            const rows = onToolingQuery?.(type, where);
+            if (rows) return rows;
             if (type === 'EntityDefinition')
               return [{ DurableId: 'Account', QualifiedApiName: 'Account' }];
             if (type === 'FieldDefinition')
@@ -860,7 +864,9 @@ describe('source delta', () => {
     const connection = sourceDeltaConnection(
       metadataList,
       dependencies,
-      (type, where) => toolingQueries.push({ type, where })
+      (type, where) => {
+        toolingQueries.push({ type, where });
+      }
     );
     const result = await generateSourceDelta({
       root,
@@ -1210,19 +1216,76 @@ describe('source delta', () => {
     expect(prePackage).to.include('<members>UsesValue</members>');
   });
 
-  it('deploys an empty Flow version and keeps only the latest version', async () => {
-    const metadataList = async ({ type }: { type: string }) => {
-      if (type === 'Flow')
-        return [{ id: '301000000000001', fullName: 'UsesValue' }];
-      return [];
-    };
-    const connection = sourceDeltaConnection(metadataList, [
-      {
-        MetadataComponentId: '301000000000001',
-        MetadataComponentType: 'Flow',
-        RefMetadataComponentId: '00N000000000001',
-      },
-    ]);
+  it('resolves historical Flow versions and merges their field references', async () => {
+    const fieldsDirectory = path.join(
+      root,
+      'force-app/main/default/objects/Account/fields'
+    );
+    const valueFieldPath = path.join(
+      fieldsDirectory,
+      'Value__c.field-meta.xml'
+    );
+    const otherFieldPath = path.join(
+      fieldsDirectory,
+      'Other__c.field-meta.xml'
+    );
+    await fs.outputFile(valueFieldPath, fieldBefore);
+    await fs.outputFile(
+      otherFieldPath,
+      fieldBefore.replaceAll('Value__c', 'Other__c')
+    );
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'add Other__c'], { cwd: root });
+    await fs.outputFile(valueFieldPath, fieldAfter);
+    await fs.outputFile(
+      otherFieldPath,
+      fieldAfter.replaceAll('Value__c', 'Other__c')
+    );
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'convert both fields'], {
+      cwd: root,
+    });
+
+    const connection = sourceDeltaConnection(
+      async ({ type }) =>
+        type === 'Flow'
+          ? [{ id: '301000000000003', fullName: 'UsesValue' }]
+          : [],
+      [
+        {
+          MetadataComponentId: '301Az00000fc68nIAA',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000001',
+        },
+        {
+          MetadataComponentId: '301000000000002',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000002',
+        },
+        {
+          MetadataComponentId: '301000000000003',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000002',
+        },
+      ],
+      (type, where) => {
+        if (type === 'Flow') {
+          expect(where.Id).to.have.members([
+            '301000000000002AAA',
+            '301000000000003AAA',
+            '301Az00000fc68nIAA',
+          ]);
+          return [
+            { Id: '301Az00000fc68n', DefinitionId: '300000000000001AAA' },
+            { Id: '301000000000002AAA', DefinitionId: '300000000000001' },
+          ];
+        }
+        if (type === 'FlowDefinition') {
+          expect(where).to.deep.equal({ Id: ['300000000000001AAA'] });
+          return [{ Id: '300000000000001AAA', DeveloperName: 'UsesValue' }];
+        }
+      }
+    );
 
     const result = await generateSourceDelta({
       root,
@@ -1233,6 +1296,109 @@ describe('source delta', () => {
       connection,
     });
 
+    expect(result.hardBlockers).to.deep.equal([]);
+    expect(result.fieldDependencies).to.deep.equal([
+      {
+        type: 'Flow',
+        fullName: 'UsesValue',
+        managed: false,
+        fieldNames: ['Account.Other__c', 'Account.Value__c'],
+        path: 'force-app/main/default/flows/UsesValue.flow-meta.xml',
+      },
+    ]);
+    expect(result.flows).to.deep.equal(['UsesValue']);
+  });
+
+  it('reports managed Flow names and unresolved Flow version IDs', async () => {
+    const connection = sourceDeltaConnection(
+      async () => [],
+      [
+        {
+          MetadataComponentId: '301000000000001AAA',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000001',
+        },
+        {
+          MetadataComponentId: '301000000000002AAA',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000001',
+        },
+      ],
+      (type) => {
+        if (type === 'Flow')
+          return [
+            { Id: '301000000000001AAA', DefinitionId: '300000000000001AAA' },
+          ];
+        if (type === 'FlowDefinition')
+          return [
+            {
+              Id: '300000000000001AAA',
+              DeveloperName: 'UsesValue',
+              NamespacePrefix: 'pkg',
+            },
+          ];
+      }
+    );
+
+    const result = await generateSourceDelta({
+      root,
+      packageDirectories: [{ path: 'force-app' }],
+      from: 'HEAD~1',
+      outputDirectory: path.join(root, 'output'),
+      apiVersion: '66.0',
+      connection,
+    });
+
+    expect(result.hardBlockers).to.have.members([
+      'Managed dependency cannot be changed: Flow:pkg__UsesValue',
+      'Unable to resolve Flow with id 301000000000002AAA (references Account.Value__c)',
+    ]);
+    expect(result.fieldDependencies).to.deep.equal([
+      {
+        type: 'Flow',
+        fullName: 'pkg__UsesValue',
+        managed: true,
+        fieldNames: ['Account.Value__c'],
+        path: undefined,
+      },
+    ]);
+    expect(result.flows).to.deep.equal([]);
+  });
+
+  it('deploys an empty Flow version and keeps only the latest version', async () => {
+    const metadataList = async ({ type }: { type: string }) => {
+      if (type === 'Flow')
+        return [{ id: '301000000000001', fullName: 'UsesValue' }];
+      return [];
+    };
+    const connection = sourceDeltaConnection(
+      metadataList,
+      [
+        {
+          MetadataComponentId: '301000000000001',
+          MetadataComponentType: 'Flow',
+          RefMetadataComponentId: '00N000000000001',
+        },
+      ],
+      (type) => {
+        if (type === 'Flow') throw new Error('Tooling API unavailable');
+      }
+    );
+
+    const result = await generateSourceDelta({
+      root,
+      packageDirectories: [{ path: 'force-app' }],
+      from: 'HEAD~1',
+      outputDirectory: path.join(root, 'output'),
+      apiVersion: '66.0',
+      connection,
+      verbose: true,
+    });
+
+    expect(result.hardBlockers).to.deep.equal([]);
+    expect(result.diagnostics).to.include(
+      'Flow query failed: "Error: Tooling API unavailable"'
+    );
     const generated = await fs.readFile(
       path.join(
         root,
