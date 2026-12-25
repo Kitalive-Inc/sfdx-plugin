@@ -2,7 +2,7 @@ import { expect } from 'chai';
 import esmock from 'esmock';
 import { TestContext } from '@salesforce/core/testSetup';
 import * as csv from 'fast-csv';
-import { normalizeDateString } from '../../../../../src/commands/kit/data/csv/convert.js';
+import { normalizeDateString } from '../../../../../src/csv.js';
 
 describe('normalizeDateString', () => {
   it('null', () => {
@@ -41,6 +41,7 @@ describe('kit data csv convert', () => {
     loadScript = $$.SANDBOX.stub();
     Command = await esmock(
       '../../../../../src/commands/kit/data/csv/convert.js',
+      {},
       {
         'fast-csv': { writeToStream },
         'fs-extra': { createReadStream, createWriteStream, readJson },

@@ -19,12 +19,13 @@ import {
   IngestOperation,
   QueryJobV2,
 } from '@jsforce/jsforce-node/lib/api/bulk2.js';
-import CsvConvertCommand, {
+import {
   CsvCommand,
   convertCsv,
   prepareCsvConversion,
   CsvConvertOptions,
-} from './commands/kit/data/csv/convert.js';
+  csvFlags,
+} from './csv.js';
 import * as utils from './utils.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
@@ -374,8 +375,6 @@ export async function bulkLoadStream(
     await closeJob();
   }
 }
-
-const csvFlags = CsvConvertCommand.flags;
 
 function createCsvWriter(file: string) {
   const formatter = format({ headers: true, writeBOM: true });
