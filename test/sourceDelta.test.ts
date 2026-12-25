@@ -987,6 +987,61 @@ describe('source delta', () => {
     ).to.equal(false);
   });
 
+  it('decodes URL-encoded Layout members in package.xml', async () => {
+    const layouts = [
+      {
+        filename: 'FictionalProject__c-(Internal)Sample Layout',
+        member: 'FictionalProject__c-(Internal)Sample Layout',
+      },
+      {
+        filename: 'demo_pkg__PurchaseItem__c-%28Internal%29Sample Layout',
+        member: 'demo_pkg__PurchaseItem__c-(Internal)Sample Layout',
+      },
+      {
+        filename: 'FictionalProject__c-%28v1%2E2%29Sample Layout',
+        member: 'FictionalProject__c-(v1.2)Sample Layout',
+      },
+      {
+        filename: 'FictionalProject__c-Sample%E3%83%BBDelivery Layout',
+        member: 'FictionalProject__c-Sample・Delivery Layout',
+      },
+      {
+        filename: 'FictionalProject__c-Literal%252E Layout',
+        member: 'FictionalProject__c-Literal%252E Layout',
+      },
+      {
+        filename: 'FictionalProject__c-100% Complete Layout',
+        member: 'FictionalProject__c-100% Complete Layout',
+      },
+    ];
+    for (const { filename } of layouts) {
+      const filepath = path.join(
+        root,
+        'force-app/main/default/layouts',
+        `${filename}.layout-meta.xml`
+      );
+      await fs.outputFile(
+        filepath,
+        '<Layout xmlns="http://soap.sforce.com/2006/04/metadata"/>\n'
+      );
+    }
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'add layouts'], { cwd: root });
+
+    const result = await generateSourceDelta({
+      root,
+      packageDirectories: [{ path: 'force-app' }],
+      from: 'HEAD~1',
+      outputDirectory: path.join(root, 'output'),
+    });
+    const manifest = await fs.readFile(result.manifests.package, 'utf8');
+    for (const { member } of layouts)
+      expect(manifest).to.include(`<members>${member}</members>`);
+    expect(manifest).not.to.include('%28');
+    expect(manifest).not.to.include('%29');
+    expect(manifest).not.to.include('%E3%83%BB');
+  });
+
   it('omits Layout dependencies from suggestions while allowing explicit edits', async () => {
     const layouts = [
       { id: '0Rb000000000001', name: 'Account-(内部用)案件レイアウト' },

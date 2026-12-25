@@ -336,16 +336,25 @@ function parseManifest(xml: string | undefined): {
   return { manifest, version: data.Package?.version };
 }
 
-function metadataKey(type: string, fullName: string): string {
-  // Metadata API and source filenames can use different spellings of Layout names.
-  if (type === 'Layout') {
-    try {
-      return `${type}#${decodeURIComponent(fullName)}`;
-    } catch {
-      // A literal percent sign can appear in a Layout name.
-    }
+function decodeLayoutName(fullName: string): string {
+  try {
+    return decodeURIComponent(fullName);
+  } catch {
+    // A literal percent sign can appear in a Layout name.
+    return fullName;
   }
-  return `${type}#${fullName}`;
+}
+
+function metadataKey(type: string, fullName: string): string {
+  return `${type}#${type === 'Layout' ? decodeLayoutName(fullName) : fullName}`;
+}
+
+function layoutManifestMember(fullName: string): string {
+  const decoded = decodeLayoutName(fullName);
+  // Keep escaped literal percent sequences stable when a manifest is rewritten.
+  if (decoded.includes('%') && decodeLayoutName(decoded) !== decoded)
+    return fullName;
+  return decoded;
 }
 
 function hasManifestMember(
@@ -381,10 +390,16 @@ function manifestXml(manifest: Manifest, version: string): string {
   const types = [...manifest]
     .filter(([, members]) => members.size)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, members]) => ({
-      members: [...members].sort((a, b) => a.localeCompare(b)),
-      name,
-    }));
+    .map(([name, members]) => {
+      const manifestMembers =
+        name === 'Layout'
+          ? new Set(Array.from(members, layoutManifestMember))
+          : members;
+      return {
+        members: [...manifestMembers].sort((a, b) => a.localeCompare(b)),
+        name,
+      };
+    });
   const content = builder.build({
     Package: {
       '@_xmlns': namespace,
