@@ -16,7 +16,7 @@
     "dayjs": "^1.11.19",
     "express": "^5.2.1",
     "fast-csv": "^5.0.5",
-    "fast-xml-parser": "^5.10.1",
+    "fast-xml-parser": "^5.12.1",
     "fs-extra": "^11.3.3",
     "graphql": "16.11.0",
     "iconv-lite": "^0.6.3",
@@ -78,14 +78,20 @@
   },
   "repository": "Kitalive-Inc/sfdx-plugin",
   "resolutions": {
+    "**/@commitlint/is-ignored/semver": "7.8.6",
     "@oclif/core": "4.14.0",
     "@salesforce/dev-scripts/linkinator": "8.0.4",
     "@salesforce/dev-scripts/nyc": "18.0.0",
     "mocha/diff": "8.0.3",
     "lodash-es": "4.18.1",
-    "serialize-javascript": "7.0.5",
+    "serialize-javascript": "7.1.6",
     "sfdx-git-delta/**/get-uri/basic-ftp": "6.2.6",
-    "sfdx-git-delta/zod": "4.6.7"
+    "sfdx-git-delta/zod": "4.6.7",
+    "**/linkinator/glob": "14.0.9",
+    "**/nyc/glob": "14.0.9",
+    "**/rimraf/glob": "14.0.9",
+    "**/test-exclude/glob": "14.0.9",
+    "**/ts-json-schema-generator/glob": "14.0.9"
   },
   "scripts": {
     "build": "wireit",

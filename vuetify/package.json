@@ -15,6 +15,11 @@
     "vue": "^3.5.46",
     "vuetify": "^3.5.8"
   },
+  "resolutions": {
+    "**/@typescript-eslint/typescript-estree/minimatch": "11.0.10",
+    "**/@vue/language-core/minimatch": "11.0.10",
+    "**/unplugin-vue-components/minimatch": "11.0.10"
+  },
   "devDependencies": {
     "@babel/types": "^7.24.0",
     "@types/node": "^20.11.25",
