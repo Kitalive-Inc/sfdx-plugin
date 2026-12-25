@@ -158,6 +158,18 @@ type FlowMetadataFile = {
   };
 };
 
+type FieldSetItem = {
+  [key: symbol]: { startIndex?: number; endIndex?: number } | undefined;
+  field?: string;
+};
+
+type FieldSetXml = {
+  FieldSet?: {
+    availableFields?: FieldSetItem | FieldSetItem[];
+    displayedFields?: FieldSetItem | FieldSetItem[];
+  };
+};
+
 export type GenerateSourceDeltaOptions = {
   root: string;
   packageDirectories: PackageDirectory[];
@@ -887,6 +899,11 @@ function metadataInfo(
   }
   const field = fieldFullName(normalized);
   if (field) return { type: 'CustomField', fullName: field };
+  const fieldSet = normalized.match(
+    /(?:^|\/)objects\/([^/]+)\/fieldSets\/([^/]+)\.fieldSet-meta\.xml$/
+  );
+  if (fieldSet)
+    return { type: 'FieldSet', fullName: `${fieldSet[1]}.${fieldSet[2]}` };
   const validationRule = normalized.match(
     /\/objects\/([^/]+)\/validationRules\/([^/]+)\.validationRule-meta\.xml$/
   );
@@ -930,21 +947,105 @@ function countRollupSummary(xml: string): string {
     );
 }
 
+function transformFieldSetReference(
+  filepath: string,
+  content: string,
+  fullName: string,
+  selectedFieldNames: string[],
+  reviews: ManualReview[]
+): string {
+  const objectName = fullName.split('.')[0];
+  const selected = new Set(selectedFieldNames);
+  const selectedTerminals = new Set(
+    selectedFieldNames.map((fieldName) => fieldName.split('.').at(-1) ?? '')
+  );
+  // fast-xml-parser reports offsets in normalized XML, so map them back after CRLF collapse.
+  const originalOffsets: number[] = [0];
+  let originalIndex = 0;
+  for (let index = 0; index < content.length; index += 1) {
+    if (content[index] === '\r' && content[index + 1] === '\n') {
+      originalIndex += 2;
+      index += 1;
+    } else {
+      originalIndex += 1;
+    }
+    originalOffsets.push(originalIndex);
+  }
+  const fieldSetParser = new XMLParser({
+    captureMetaData: true,
+    ignoreAttributes: false,
+    parseTagValue: false,
+    trimValues: false,
+  });
+  const parsed = fieldSetParser.parse(content) as FieldSetXml;
+  const fieldSet = parsed.FieldSet;
+  if (!fieldSet) return content;
+  const metadataSymbol = XMLParser.getMetaDataSymbol() as symbol;
+  const removals: Array<{ start: number; end: number }> = [];
+  const relationshipPaths = new Set<string>();
+  for (const collection of [
+    fieldSet.availableFields,
+    fieldSet.displayedFields,
+  ]) {
+    for (const item of array(collection)) {
+      const value = item.field;
+      if (typeof value !== 'string') continue;
+      const fieldPath = value.trim();
+      const segments = fieldPath.split('.');
+      if (segments.length === 1) {
+        const { startIndex, endIndex } = item[metadataSymbol] ?? {};
+        if (
+          selected.has(`${objectName}.${fieldPath}`) &&
+          startIndex !== undefined &&
+          endIndex !== undefined
+        ) {
+          removals.push({
+            start: originalOffsets[startIndex],
+            end: originalOffsets[endIndex],
+          });
+        }
+        continue;
+      }
+      if (
+        selectedTerminals.has(segments[segments.length - 1]) ||
+        segments
+          .slice(0, -1)
+          .some(
+            (segment) =>
+              segment.endsWith('__r') &&
+              selectedTerminals.has(segment.replace(/__r$/, '__c'))
+          )
+      )
+        relationshipPaths.add(fieldPath);
+    }
+  }
+  for (const value of relationshipPaths) {
+    reviews.push({
+      path: filepath,
+      reason: `FieldSet relationship path requires manual review (${objectName}: ${value})`,
+    });
+  }
+  let transformed = content;
+  for (const range of removals.sort((left, right) => right.start - left.start))
+    transformed =
+      transformed.slice(0, range.start) + transformed.slice(range.end);
+  return transformed;
+}
+
 function transformReference(
   filepath: string,
   content: string,
   tokens: string[],
-  reviews: ManualReview[]
-): string | undefined {
-  const info = metadataInfo(filepath);
-  if (!info) return undefined;
-  if (info.type === 'FlexiPage') {
+  reviews: ManualReview[],
+  type: string
+): string {
+  if (type === 'FlexiPage') {
     return content.replace(
       /<itemInstances>[\s\S]*?<\/itemInstances>\s*/g,
       (item) => (tokens.some((token) => item.includes(token)) ? '' : item)
     );
   }
-  if (info.type === 'CustomField' && /<formula[\s>]/.test(content)) {
+  if (type === 'CustomField' && /<formula[\s>]/.test(content)) {
     return content.replace(
       /<formula(?:\s[^>]*)?>[\s\S]*?<\/formula>/,
       `<formula>${constantFormula(content)}</formula>`
@@ -1219,10 +1320,19 @@ async function editReferences(
       fieldName,
       fieldName.split('.')[1],
     ]);
-    const transformed = transformReference(filepath, content, tokens, reviews);
-    if (transformed === undefined || transformed === content) {
+    const transformed =
+      info.type === 'FieldSet'
+        ? transformFieldSetReference(
+            filepath,
+            content,
+            info.fullName,
+            dependency.fieldNames,
+            reviews
+          )
+        : transformReference(filepath, content, tokens, reviews, info.type);
+    if (transformed === content) {
       warnings.push(`Reference could not be edited automatically: ${filepath}`);
-      if (settings.copyUnchanged && transformed !== undefined) {
+      if (settings.copyUnchanged) {
         reviews.push({
           path: filepath,
           reason: 'Field references must be edited manually',
@@ -1240,7 +1350,10 @@ async function editReferences(
       }
       continue;
     }
-    if (tokens.some((token) => token && transformed.includes(token))) {
+    if (
+      info.type !== 'FieldSet' &&
+      tokens.some((token) => token && transformed.includes(token))
+    ) {
       warnings.push(
         `Field reference remains after automatic editing: ${filepath}`
       );

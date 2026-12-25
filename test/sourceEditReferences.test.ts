@@ -28,6 +28,8 @@ describe('source edit references', () => {
     'force-app/main/default/objects/Account/fields/Total__c.field-meta.xml';
   const layoutPath =
     'force-app/main/default/layouts/Account-Account Layout.layout-meta.xml';
+  const fieldSetPath =
+    'force-app/main/default/objects/Line__c/fieldSets/Details.fieldSet-meta.xml';
 
   beforeEach(async () => {
     root = await fs.mkdtemp(
@@ -63,6 +65,26 @@ describe('source edit references', () => {
     await fs.outputFile(
       path.join(root, layoutPath),
       `<?xml version="1.0"?><Layout xmlns="http://soap.sforce.com/2006/04/metadata"><layoutSections /></Layout>\n`
+    );
+    await fs.outputFile(
+      path.join(root, fieldSetPath),
+      `<?xml version="1.0"?>
+<FieldSet xmlns="http://soap.sforce.com/2006/04/metadata">
+  <fullName>Details</fullName>
+  <label>Details</label>
+  <description><![CDATA[<displayedFields><field>Value__c</field></displayedFields>]]></description>
+  <availableFields>
+    <field>Value__c</field>
+    <isRequired>true</isRequired>
+  </availableFields>
+  <availableFields><field>Other__c</field></availableFields>
+  <availableFields><field>OtherOnly__c</field></availableFields>
+  <availableFields><field>Related__r.Value__c</field></availableFields>
+  <displayedFields><field>Value__c</field></displayedFields>
+  <displayedFields><field>Value__cExtra</field></displayedFields>
+  <!-- <availableFields><field>Value__c</field></availableFields> -->
+</FieldSet>
+`
     );
     execFileSync('git', ['init', '-q'], { cwd: root });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], {
@@ -239,6 +261,55 @@ describe('source edit references', () => {
         command.includes("--target-org 'override'")
       )
     ).to.equal(true);
+  });
+
+  it('removes exact fields from both FieldSet lists and preserves other references', async () => {
+    const result = await editSourceReferences({
+      root,
+      packageDirectories: [{ path: 'force-app' }],
+      from: 'HEAD~1',
+      fields: ['Line__c.Value__c', 'Other__c.OtherOnly__c'],
+      paths: [fieldSetPath],
+      outputDirectory: path.join(root, 'output'),
+    });
+    const edited = await fs.readFile(
+      path.join(root, 'output/preDeploy', fieldSetPath),
+      'utf8'
+    );
+    const metadataXml = edited.replace(
+      /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g,
+      ''
+    );
+    expect(metadataXml).not.to.include('<field>Value__c</field>');
+    expect(edited).not.to.include('<isRequired>true</isRequired>');
+    expect(edited).to.include('<field>Other__c</field>');
+    expect(edited).to.include('<field>OtherOnly__c</field>');
+    expect(edited).to.include('<field>Related__r.Value__c</field>');
+    expect(edited).to.include('<field>Value__cExtra</field>');
+    expect(edited).to.include(
+      '<![CDATA[<displayedFields><field>Value__c</field></displayedFields>]]>'
+    );
+    expect(edited).to.include(
+      '<!-- <availableFields><field>Value__c</field></availableFields> -->'
+    );
+    expect(result.paths).to.deep.equal([{ path: fieldSetPath, changed: true }]);
+    expect(result.manualReview).to.deep.include({
+      path: fieldSetPath,
+      reason:
+        'FieldSet relationship path requires manual review (Line__c: Related__r.Value__c)',
+    });
+    const prePackage = await fs.readFile(
+      path.join(root, 'output/preDeploy/package.xml'),
+      'utf8'
+    );
+    expect(prePackage).to.include('<name>FieldSet</name>');
+    expect(prePackage).to.include('<members>Line__c.Details</members>');
+    const deployPackage = await fs.readFile(
+      path.join(root, 'output/deploy/package.xml'),
+      'utf8'
+    );
+    expect(deployPackage).to.include('<name>FieldSet</name>');
+    expect(deployPackage).to.include('<members>Line__c.Details</members>');
   });
 
   it('continues editing an existing pre-deploy file without force', async () => {
